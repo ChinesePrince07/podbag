@@ -167,6 +167,9 @@ impl Artifact {
 /// Next to an image that EROFS cannot hold: the reason. The image uses its hard-link tree.
 const REFUSED: &str = "rootfs.erofs.refused";
 
+/// Next to an image whose files got their SELinux label: what they were labelled for.
+const LABELLED: &str = "selinux-labelled";
+
 /// Where a container's lower layer comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageRoot {
@@ -554,6 +557,7 @@ impl Store {
 
     /// Write `kind` into `dir` under a temporary name, then rename it into place. When
     /// another process finished first (a directory cannot replace one), theirs stays.
+    /// The SELinux marker goes before the rename: new files need the label again.
     fn place(&self, dir: &Path, kind: Artifact, tree: &tree::Tree, created: u64) -> Result<()> {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let dest = dir.join(kind.name());
@@ -567,6 +571,7 @@ impl Store {
             .write_artifact(kind, tree, &tmp, created)
             // The artifact (and the copies its tree made) reach the disk before its name.
             .and_then(|()| self.objects.sync())
+            .and_then(|()| forget_labels(dir))
             .and_then(|()| match std::fs::rename(&tmp, &dest) {
                 Ok(()) => Ok(()),
                 Err(_) if dest.exists() => Ok(()),
@@ -1836,6 +1841,7 @@ impl Store {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(io_error(&mark, e)),
             _ => {}
         }
+        forget_labels(&dir)?;
         let mut doomed = Vec::new();
         for artifact in [Artifact::Erofs, Artifact::Tree] {
             let path = dir.join(artifact.name());
@@ -2130,6 +2136,75 @@ impl Store {
         Ok(index)
     }
 
+    /// Run `label` on every path a container of image `digest` reads from the store: the
+    /// object files of its layers (and their folders) under composefs, else its hard-link
+    /// tree. A marker next to the image remembers `key`, the objects' generation and the
+    /// artifact: while they stay the same, a later call does nothing. Building or removing
+    /// an artifact removes the marker. Returns whether it labelled. Call it under the
+    /// shared lock, after `image_root`.
+    #[cfg(unix)]
+    pub fn label_image_files(
+        &self,
+        digest: &str,
+        key: &str,
+        mut label: impl FnMut(&Path) -> Result<()>,
+    ) -> Result<bool> {
+        let artifact = self.artifact(digest);
+        let built = self.image_dir(digest).join(artifact.name());
+        let stamp = format!(
+            "{key}\n{}\n{}\n",
+            self.objects.cold_generation(),
+            artifact.name()
+        );
+        let marker = self.image_dir(digest).join(LABELLED);
+        if std::fs::read_to_string(&marker).is_ok_and(|m| m == stamp) {
+            return Ok(false);
+        }
+        match artifact {
+            Artifact::Erofs => {
+                let mut folders = HashSet::new();
+                label(&self.objects_dir())?;
+                for id in &self.read_record(digest)?.diff_ids {
+                    for e in self.read_layer_index(id)?.entries {
+                        let EntryKind::File { object, .. } = e.kind else {
+                            continue;
+                        };
+                        let variant = e.mtime.map(|t| ObjectStore::variant_key(&object, t));
+                        for key in std::iter::once(object).chain(variant) {
+                            let path = self.objects.path(&key);
+                            if !path.exists() {
+                                continue; // no copy with this time, or compressed
+                            }
+                            if let Some(dir) = path.parent()
+                                && folders.insert(dir.to_path_buf())
+                            {
+                                label(dir)?;
+                            }
+                            label(&path)?;
+                        }
+                    }
+                }
+            }
+            Artifact::Tree => {
+                // Its files are hard links to the objects: those get the label too.
+                let mut folders = vec![built];
+                label(&folders[0])?;
+                while let Some(dir) = folders.pop() {
+                    for entry in std::fs::read_dir(&dir).map_err(|e| io_error(&dir, e))? {
+                        let entry = entry.map_err(|e| io_error(&dir, e))?;
+                        let path = entry.path();
+                        label(&path)?;
+                        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                            folders.push(path);
+                        }
+                    }
+                }
+            }
+        }
+        std::fs::write(&marker, stamp).map_err(|e| io_error(&marker, e))?;
+        Ok(true)
+    }
+
     fn read_record(&self, digest: &str) -> Result<ImageRecord> {
         read_json(&self.image_dir(digest).join("image.json"))
     }
@@ -2390,6 +2465,15 @@ fn remove_tree_once(path: &Path) -> std::io::Result<()> {
             std::fs::remove_dir_all(path)
         }
         Err(e) => Err(e),
+    }
+}
+
+/// Remove the image's SELinux marker (see [`Store::label_image_files`]), if it has one.
+fn forget_labels(dir: &Path) -> Result<()> {
+    let marker = dir.join(LABELLED);
+    match std::fs::remove_file(&marker) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(io_error(&marker, e)),
+        _ => Ok(()),
     }
 }
 
@@ -3647,6 +3731,44 @@ mod tests {
         assert!(s.has_artifact(&rec.digest));
         assert_eq!(snapshot(&s.rootfs_path(&rec.digest)), before);
         assert_eq!(s.objects.cold_stats().unwrap().objects, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn image_files_are_labelled_once_until_they_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let s = open(&tmp);
+        let rec = s
+            .import_for_test(
+                "a",
+                vec![file_layer(&[("big", &[3u8; 20_000]), ("small", b"x")])],
+                1,
+            )
+            .unwrap();
+        s.ensure_artifact(&rec.digest).unwrap();
+        let mut seen = Vec::new();
+        let walk = |seen: &mut Vec<PathBuf>, key: &str| {
+            s.label_image_files(&rec.digest, key, |p| {
+                seen.push(p.to_path_buf());
+                Ok(())
+            })
+            .unwrap()
+        };
+        assert!(walk(&mut seen, "l1"));
+        assert!(seen.iter().any(|p| p.ends_with("big")), "{seen:?}");
+        let first = seen.len();
+        // The second create of a container of the image does not walk again.
+        assert!(!walk(&mut seen, "l1"));
+        assert_eq!(seen.len(), first);
+        // Another label, or files built again, are labelled again.
+        assert!(walk(&mut seen, "l2"));
+        assert_eq!(seen.len(), 2 * first);
+        // The rebuilt tree may get the old one's inode number: the build itself drops
+        // the marker.
+        remove_tree(&s.rootfs_path(&rec.digest)).unwrap();
+        s.ensure_artifact(&rec.digest).unwrap();
+        assert!(!s.image_dir(&rec.digest).join(LABELLED).exists());
+        assert!(walk(&mut seen, "l2"));
     }
 
     #[cfg(unix)]
