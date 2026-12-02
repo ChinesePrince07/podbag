@@ -77,9 +77,16 @@ fn manage(ui: &mut Screen, cluster: &LocalCluster) -> Result<(LocalAction, &'sta
         ui.t("kube.localNodes"),
         cluster.nodes
     );
-    let actions = ["kube.localReset", "action.remove"];
-    let i = ui.pick(&title, &actions.map(|key| ui.t(key)))?;
-    let (action, confirm, progress) = if i == 0 {
+    let actions = ["action.inspect", "kube.localReset", "action.remove"];
+    let rows = actions.map(|key| ui.t(key));
+    let i = loop {
+        let selected = ui.pick(&title, &rows)?;
+        if selected != 0 {
+            break selected;
+        }
+        ui.json("kube.localTitle", cluster)?;
+    };
+    let (action, confirm, progress) = if i == 1 {
         (
             LocalAction::Reset(cluster.context.clone()),
             "kube.localResetConfirm",
