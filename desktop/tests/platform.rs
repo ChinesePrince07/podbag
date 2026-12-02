@@ -252,8 +252,28 @@ fn the_window_stops_polling_while_hidden() {
     // Hidden, the timers do nothing and ask for no wake-up soon.
     h.timer();
     assert!(app(&h).hidden);
+    assert!(h.wake_at().is_none());
     h.message(NativeMsg::Action(Action::Open));
     assert!(!app(&h).hidden);
+    assert!(h.wake_at().is_some());
+}
+
+#[test]
+fn a_hidden_update_schedules_its_quit_without_reopening() {
+    let (mut h, _) = window(true);
+    h.close_window();
+    h.timer();
+    assert!(h.wake_at().is_none());
+
+    let delay = std::time::Duration::from_secs(60);
+    let before = std::time::Instant::now();
+    h.view_mut().app.desktop.quit_soon(delay);
+    h.message(NativeMsg::App(Msg::Wake));
+    let due = h
+        .wake_at()
+        .expect("the hidden update must wake the event loop");
+    assert!((before + delay..=std::time::Instant::now() + delay).contains(&due));
+    assert!(!h.window_visible());
 }
 
 #[test]
@@ -263,6 +283,7 @@ fn quit_soon_ends_the_app_after_the_delay() {
         .app
         .desktop
         .quit_soon(std::time::Duration::from_millis(0));
+    h.close_window();
     h.timer();
     assert!(h.quit_requested());
 }
