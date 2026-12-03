@@ -270,7 +270,10 @@ fn draw_header(f: &mut Frame, app: &mut App, area: Rect) {
             Color::Rgb(218, 206, 230)
         };
         spans.push(Span::styled("  VM ", dim));
-        spans.push(Span::styled(vm, Style::new().fg(color)));
+        spans.push(Span::styled(
+            vm_state_text(vm, &app.appearance),
+            Style::new().fg(color),
+        ));
     }
     let docker_at = spans.len() + 1;
     if let Some(d) = &app.docker {
@@ -886,20 +889,22 @@ fn draw_details(f: &mut Frame, app: &App, id: &str, name: &str, area: Rect, stac
     draw_fields(f, app, name, lines, area, stacked);
 }
 
+/// The VM's state in the user's language: `standby` is the sleep mode.
+fn vm_state_text(state: &str, look: &super::preferences::Appearance) -> String {
+    look.text(&format!(
+        "vm.state.{}",
+        if state == "not set up" {
+            "notSetUp"
+        } else {
+            state
+        }
+    ))
+}
+
 fn vm_summary(info: &serde_json::Value, look: &super::preferences::Appearance) -> String {
     let mut fields = Vec::new();
     if let Some(state) = info["state"].as_str() {
-        fields.push(format!(
-            "VM · {}",
-            look.text(&format!(
-                "vm.state.{}",
-                if state == "not set up" {
-                    "notSetUp"
-                } else {
-                    state
-                }
-            ))
-        ));
+        fields.push(format!("VM · {}", vm_state_text(state, look)));
     }
     if let Some(n) = info["containers"].as_u64() {
         fields.push(format!("{} {n}", look.text("vm.containers")));
@@ -1524,6 +1529,27 @@ mod tests {
                 && card.contains(&look.text("vm.containers"))
         );
         assert!(!vm_summary(&serde_json::json!({"state":"stopped"}), &look).contains('%'));
+    }
+
+    #[test]
+    fn a_vm_that_powered_off_when_idle_is_in_sleep_mode() {
+        let mut app = sample();
+        app.appearance.language = "en".into();
+        app.vm = Some("standby");
+        app.vm_info = None;
+        let s = screen(&mut app, 100, 24);
+        assert!(s.contains("VM Sleep mode"), "{s}");
+        assert!(!s.contains("standby"), "{s}");
+        app.vm = Some("stopped");
+        let s = screen(&mut app, 100, 24);
+        assert!(s.contains("VM Stopped") && !s.contains("Sleep mode"), "{s}");
+        let ko = super::super::preferences::Appearance {
+            language: "ko".into(),
+            ..Default::default()
+        };
+        assert_eq!(vm_state_text("standby", &ko), "수면 모드");
+        let card = vm_summary(&serde_json::json!({"state":"standby"}), &ko);
+        assert_eq!(card, "VM · 수면 모드");
     }
 
     #[test]
