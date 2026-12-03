@@ -27,6 +27,8 @@ mod run;
 mod sandbox;
 #[cfg(unix)]
 mod service;
+#[cfg(target_os = "linux")]
+mod swarm;
 mod tui;
 mod volume;
 
@@ -120,7 +122,18 @@ fn main() {
     if let Some(code) = windows_front(std::env::args().skip(1).collect()) {
         std::process::exit(code);
     }
-    let cli = Cli::parse();
+    let cli = Cli::try_parse().unwrap_or_else(|e| {
+        if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("network"))
+            && let Ok(args) = std::env::args_os()
+                .skip(1)
+                .map(|a| a.into_string())
+                .collect::<Result<Vec<_>, _>>()
+            && let Some(cli) = extended_network(&args, &e)
+        {
+            return cli;
+        }
+        e.exit()
+    });
     std::process::exit(dispatch(cli.cmd));
 }
 
@@ -185,6 +198,23 @@ fn windows_front(args: Vec<String>) -> Option<i32> {
 #[cfg(any(windows, test))]
 fn wsl_argv(cli: &Cli, mut argv: Vec<String>) -> Result<Vec<String>, String> {
     use podbag::wsl::{wsl_path, wsl_volume};
+    for (i, prefix) in swarm_input_files(cli, &argv) {
+        let (option, path) = argv[i].split_at(prefix);
+        if matches!(cli.cmd, Cmd::Stack(_)) {
+            let paths = compose_paths(path)?;
+            let paths = paths
+                .iter()
+                .map(|p| wsl_path(p))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut record = csv::Writer::from_writer(Vec::new());
+            record.write_record(paths).map_err(|e| e.to_string())?;
+            let bytes = record.into_inner().map_err(|e| e.to_string())?;
+            let value = String::from_utf8(bytes).map_err(|e| e.to_string())?;
+            argv[i] = format!("{option}{}", value.strip_suffix('\n').unwrap_or(&value));
+        } else if path != "-" {
+            argv[i] = format!("{option}{}", wsl_path(path)?);
+        }
+    }
     match &cli.cmd {
         Cmd::Sandbox {
             cmd: args::SandboxCmd::Create(_),
@@ -193,6 +223,21 @@ fn wsl_argv(cli: &Cli, mut argv: Vec<String>) -> Result<Vec<String>, String> {
             rewrite(&mut argv, Some('v'), "--volume", a.volume.len(), wsl_volume)?;
             let rootfs = usize::from(a.rootfs.is_some());
             rewrite(&mut argv, None, "--rootfs", rootfs, wsl_path)?;
+        }
+        Cmd::Swarm {
+            cmd: args::SwarmCmd::Ca(_),
+        } => {
+            rewrite(&mut argv, None, "--ca-cert", usize::MAX, wsl_path)?;
+            rewrite(&mut argv, None, "--ca-key", usize::MAX, wsl_path)?;
+        }
+        Cmd::Swarm {
+            cmd:
+                args::SwarmCmd::WorkerAdd {
+                    ssh_config: Some(_),
+                    ..
+                },
+        } => {
+            rewrite(&mut argv, None, "--ssh-config", 1, wsl_path)?;
         }
         Cmd::Load { input: Some(_), .. } => rewrite(&mut argv, Some('i'), "--input", 1, wsl_path)?,
         Cmd::Image {
@@ -243,6 +288,73 @@ fn wsl_argv(cli: &Cli, mut argv: Vec<String>) -> Result<Vec<String>, String> {
         _ => {}
     }
     Ok(argv)
+}
+
+/// Docker's compose-file flag accepts a CSV record, including quoted commas.
+#[cfg(any(target_os = "macos", windows, test))]
+fn compose_paths(value: &str) -> Result<Vec<String>, String> {
+    let mut reader = csv::ReaderBuilder::new()
+        .has_headers(false)
+        .from_reader(value.as_bytes());
+    let record = reader
+        .records()
+        .next()
+        .transpose()
+        .map_err(|e| e.to_string())?
+        .unwrap_or_default();
+    Ok(record.iter().map(str::to_owned).collect())
+}
+
+/// Host files consumed by Swarm object creation and stack loading. Return the
+/// index and the length of any attached option prefix, such as `-cFILE`.
+#[cfg(any(target_os = "macos", windows, test))]
+fn swarm_input_files(cli: &Cli, argv: &[String]) -> Vec<(usize, usize)> {
+    let mut files = Vec::new();
+    let mut args = argv.iter().enumerate().skip(2);
+    match (&cli.cmd, argv.get(1).map(String::as_str)) {
+        (Cmd::Stack(_), Some("deploy" | "up" | "config")) => {
+            while let Some((i, arg)) = args.next() {
+                if matches!(arg.as_str(), "-c" | "--compose-file") {
+                    if let Some((j, _)) = args.next() {
+                        files.push((j, 0))
+                    }
+                } else if arg.starts_with("--compose-file=") {
+                    files.push((i, "--compose-file=".len()))
+                } else if arg.starts_with("-c") && arg.len() > 2 {
+                    files.push((i, if arg.starts_with("-c=") { 3 } else { 2 }))
+                }
+            }
+        }
+        (Cmd::Config(_) | Cmd::Secret(_), Some("create")) => {
+            let mut positional = 0;
+            let mut end = false;
+            while let Some((i, arg)) = args.next() {
+                if !end && arg == "--" {
+                    end = true;
+                    continue;
+                }
+                if !end
+                    && matches!(
+                        arg.as_str(),
+                        "-l" | "--label" | "-d" | "--driver" | "--template-driver"
+                    )
+                {
+                    args.next();
+                    continue;
+                }
+                if !end && arg.starts_with('-') && arg != "-" {
+                    continue;
+                }
+                positional += 1;
+                if positional == 2 {
+                    files.push((i, 0));
+                    break;
+                }
+            }
+        }
+        _ => {}
+    }
+    files
 }
 
 /// Change the values of the first `count` uses of an option: `--long=VALUE`,
@@ -338,6 +450,56 @@ fn runs_here(cli: &Cli) -> bool {
     )
 }
 
+/// The Docker create parser stops reading flags at the image. Ignore all container arguments after it.
+#[cfg(any(target_os = "macos", windows, test))]
+fn service_registry_image(args: &[String]) -> Option<&str> {
+    let (command, flags) = args.split_first()?;
+    if command != "create" {
+        return None;
+    }
+    let mut args = flags.iter().map(String::as_str);
+    let mut auth = false;
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return args.next().filter(|_| auth);
+        }
+        if !arg.starts_with('-') {
+            return auth.then_some(arg);
+        }
+        let (flag, value) = arg
+            .split_once('=')
+            .map_or((arg, None), |(f, v)| (f, Some(v)));
+        if flag == "--with-registry-auth" {
+            auth = value.is_none_or(|v| matches!(v, "1" | "t" | "T" | "true" | "TRUE" | "True"));
+        } else if flag.starts_with("--") {
+            if value.is_none()
+                && !matches!(
+                    flag,
+                    "--detach"
+                        | "--quiet"
+                        | "--tty"
+                        | "--read-only"
+                        | "--init"
+                        | "--no-resolve-image"
+                        | "--no-healthcheck"
+                        | "--help"
+                )
+            {
+                args.next()?;
+            }
+        } else {
+            // Short boolean flags can be grouped before a flag taking a value.
+            let rest = flag
+                .trim_start_matches('-')
+                .trim_start_matches(['d', 'q', 't']);
+            if rest.len() == 1 && value.is_none() {
+                args.next()?;
+            }
+        }
+    }
+    None
+}
+
 /// The logins a forwarded command needs, as environment for the engine in the VM or WSL:
 /// Docker's config and its credential helpers (the keychain on a Mac) are on this side.
 /// `build` takes one for each registry its Dockerfile pulls from. `run` and `create` skip
@@ -348,6 +510,13 @@ fn forwarded_logins(cli: &Cli) -> Vec<(String, String)> {
     use podbag::image::{auth, reference::Reference};
     let images = match &cli.cmd {
         Cmd::Pull { image } | Cmd::Push { image } => vec![image.clone()],
+        Cmd::Service(opts) => match opts.basic_service() {
+            Some(args::ServiceCmd::Create { image, .. }) => vec![image],
+            _ => service_registry_image(&opts.args)
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        },
         Cmd::Sandbox {
             cmd: args::SandboxCmd::Create(a),
         } => vec![a.image.clone()],
@@ -379,6 +548,23 @@ fn forwarded_logins(cli: &Cli) -> Vec<(String, String)> {
 #[cfg(any(target_os = "macos", windows, test))]
 fn parse(args: &[String]) -> Result<Cli, clap::Error> {
     Cli::try_parse_from(std::iter::once("podbag".to_string()).chain(args.iter().cloned()))
+        .or_else(|e| extended_network(args, &e).ok_or(e))
+}
+
+fn extended_network(args: &[String], error: &clap::Error) -> Option<Cli> {
+    if args.first().is_some_and(|s| s == "network")
+        && matches!(
+            error.kind(),
+            clap::error::ErrorKind::UnknownArgument | clap::error::ErrorKind::InvalidSubcommand
+        )
+    {
+        return Some(Cli {
+            cmd: Cmd::ExtendedNetwork(args::SwarmOptions {
+                args: args[1..].to_vec(),
+            }),
+        });
+    }
+    None
 }
 
 /// What the Mac's side must know of a command it sends to the VM: whether it reads stdin,
@@ -391,6 +577,21 @@ fn mac_command(cli: &Cli, argv: Vec<String>) -> podbag::macos::cli::Forward {
         paths: Vec::new(),
         env: forwarded_logins(cli),
     };
+    for (i, prefix) in swarm_input_files(cli, &f.argv) {
+        let path = &f.argv[i][prefix..];
+        let paths = if matches!(cli.cmd, Cmd::Stack(_)) {
+            compose_paths(path).unwrap_or_else(|_| vec![path.to_owned()])
+        } else {
+            vec![path.to_owned()]
+        };
+        for path in paths {
+            if path == "-" {
+                f.stdin = true;
+            } else {
+                f.paths.push(path);
+            }
+        }
+    }
     match &cli.cmd {
         Cmd::Sandbox {
             cmd: args::SandboxCmd::Create(a),
@@ -414,6 +615,31 @@ fn mac_command(cli: &Cli, argv: Vec<String>) -> podbag::macos::cli::Forward {
             f.stdin = a.interactive;
             f.argv = fill_env(&f.argv, a.args.len());
         }
+        Cmd::Swarm {
+            cmd: args::SwarmCmd::Unlock(_),
+        } => f.stdin = true,
+        Cmd::Swarm {
+            cmd: args::SwarmCmd::Ca(opts),
+        } => {
+            let mut args = opts.args.iter();
+            while let Some(arg) = args.next() {
+                if matches!(arg.as_str(), "--ca-cert" | "--ca-key") {
+                    f.paths.extend(args.next().cloned());
+                } else if let Some(path) = arg
+                    .strip_prefix("--ca-cert=")
+                    .or_else(|| arg.strip_prefix("--ca-key="))
+                {
+                    f.paths.push(path.to_owned());
+                }
+            }
+        }
+        Cmd::Swarm {
+            cmd:
+                args::SwarmCmd::WorkerAdd {
+                    ssh_config: Some(path),
+                    ..
+                },
+        } => f.paths.push(path.display().to_string()),
         Cmd::Start {
             attach,
             interactive,
@@ -621,7 +847,31 @@ fn dispatch(cmd: Cmd) -> i32 {
         } => tui::run(once, engine, !no_mouse, settings),
         Cmd::System { cmd } => image::system(cmd),
         Cmd::Cri { cmd } => cri(cmd),
-        Cmd::Swarm { cmd } => swarm(cmd),
+        #[cfg(target_os = "linux")]
+        Cmd::Swarm { cmd } => swarm::manage(cmd).map_or_else(|e| image::report(&e), |()| 0),
+        #[cfg(target_os = "linux")]
+        Cmd::Service(opts) => {
+            swarm::group("service", opts).map_or_else(|e| image::report(&e), |()| 0)
+        }
+        #[cfg(target_os = "linux")]
+        Cmd::Node(opts) => swarm::group("node", opts).map_or_else(|e| image::report(&e), |()| 0),
+        #[cfg(target_os = "linux")]
+        Cmd::Stack(opts) => swarm::group("stack", opts).map_or_else(|e| image::report(&e), |()| 0),
+        #[cfg(target_os = "linux")]
+        Cmd::Secret(opts) => {
+            swarm::group("secret", opts).map_or_else(|e| image::report(&e), |()| 0)
+        }
+        #[cfg(target_os = "linux")]
+        Cmd::Config(opts) => {
+            swarm::group("config", opts).map_or_else(|e| image::report(&e), |()| 0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        Cmd::Swarm { .. }
+        | Cmd::Service(_)
+        | Cmd::Node(_)
+        | Cmd::Stack(_)
+        | Cmd::Secret(_)
+        | Cmd::Config(_) => unsupported(),
         Cmd::Ps { all, quiet } => container::ps(all, quiet),
         Cmd::Inspect { container: c } => container::inspect(&c),
         Cmd::Logs {
@@ -634,6 +884,12 @@ fn dispatch(cmd: Cmd) -> i32 {
             containers,
         } => container::rm(&containers, force, volumes),
         Cmd::Volume { cmd } => volume::run(cmd),
+        #[cfg(target_os = "linux")]
+        Cmd::ExtendedNetwork(opts) => {
+            swarm::group("network", opts).map_or_else(|e| image::report(&e), |()| 0)
+        }
+        #[cfg(not(target_os = "linux"))]
+        Cmd::ExtendedNetwork(_) => unsupported(),
         Cmd::Network { cmd } => network::run(cmd),
         Cmd::Stop { time, containers } => container::stop(&containers, time),
         Cmd::Kill { signal, containers } => container::kill(&containers, &signal),
@@ -772,7 +1028,6 @@ fn dispatch(cmd: Cmd) -> i32 {
         Cmd::Save { output, images } => image::save(output.as_deref(), &images),
         Cmd::System { cmd } => image::system(cmd),
         Cmd::Cri { cmd } => cri(cmd),
-        Cmd::Swarm { cmd } => swarm(cmd),
         Cmd::Volume { cmd } => volume::run(cmd),
         Cmd::Network { cmd } => network::run(cmd),
         Cmd::Upgrade {
@@ -949,6 +1204,73 @@ mod tests {
     }
 
     #[test]
+    fn swarm_input_files_forward_to_wsl() {
+        let args = [
+            "create",
+            "--with-registry-auth",
+            "--name",
+            "web",
+            "-q",
+            "-eVALUE=1",
+            "registry.example/team/web",
+            "arg",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            super::service_registry_image(&args),
+            Some("registry.example/team/web")
+        );
+        let args = ["create", "nginx", "--with-registry-auth"].map(str::to_owned);
+        assert_eq!(super::service_registry_image(&args), None);
+        assert_eq!(
+            via_wsl(&[
+                "stack",
+                "up",
+                "-c",
+                r#""C:\app\base,one.yml",D:\app\more.yml"#,
+                "-c=-",
+                "site"
+            ])
+            .unwrap(),
+            [
+                "stack",
+                "up",
+                "-c",
+                r#""/mnt/c/app/base,one.yml",/mnt/d/app/more.yml"#,
+                "-c=-",
+                "site"
+            ]
+        );
+        assert_eq!(
+            via_wsl(&["stack", "deploy", "-c", r"C:\app\compose.yml", "site"]).unwrap(),
+            ["stack", "deploy", "-c", "/mnt/c/app/compose.yml", "site"]
+        );
+        assert_eq!(
+            via_wsl(&[
+                "secret",
+                "create",
+                "--label",
+                "stage=local",
+                "key",
+                r"D:\input\key"
+            ])
+            .unwrap(),
+            [
+                "secret",
+                "create",
+                "--label",
+                "stage=local",
+                "key",
+                "/mnt/d/input/key"
+            ]
+        );
+        assert_eq!(
+            via_wsl(&["config", "create", "settings", "-"]).unwrap(),
+            ["config", "create", "settings", "-"]
+        );
+    }
+
+    #[test]
     fn load_and_save_files() {
         assert_eq!(
             via_wsl(&["load", "-qi", r"C:\images\a.tar"]).unwrap(),
@@ -957,6 +1279,42 @@ mod tests {
         assert_eq!(
             via_wsl(&["save", "--output", r"out\a.tar", "alpine"]).unwrap(),
             ["save", "--output", "out/a.tar", "alpine"]
+        );
+        assert_eq!(
+            via_wsl(&[
+                "swarm",
+                "ca",
+                "--ca-cert",
+                r"C:\swarm\ca.pem",
+                r"--ca-key=C:\swarm\ca.key"
+            ])
+            .unwrap(),
+            [
+                "swarm",
+                "ca",
+                "--ca-cert",
+                "/mnt/c/swarm/ca.pem",
+                "--ca-key=/mnt/c/swarm/ca.key"
+            ]
+        );
+        assert_eq!(
+            via_wsl(&[
+                "swarm",
+                "worker-add",
+                "lab",
+                "worker",
+                "--ssh-config",
+                r"C:\ssh\config"
+            ])
+            .unwrap(),
+            [
+                "swarm",
+                "worker-add",
+                "lab",
+                "worker",
+                "--ssh-config",
+                "/mnt/c/ssh/config"
+            ]
         );
         assert_eq!(via_wsl(&["ps", "-a"]).unwrap(), ["ps", "-a"]);
     }
@@ -989,44 +1347,6 @@ mod tests {
     fn network_paths_are_refused() {
         assert!(via_wsl(&["run", "-v", r"\\server\share:/data", "alpine"]).is_err());
     }
-}
-
-#[cfg(target_os = "linux")]
-fn swarm(cmd: args::SwarmCmd) -> i32 {
-    let args::SwarmCmd::WorkerAdd {
-        name,
-        destination,
-        ssh_config,
-    } = cmd;
-    let result = (|| -> podbag::Result<String> {
-        let config = ssh_config
-            .map(|path| {
-                std::fs::canonicalize(&path)
-                    .map(|path| path.to_string_lossy().to_string())
-                    .map_err(|e| {
-                        podbag::Error::io(
-                            "cannot open SSH configuration",
-                            &e,
-                            "give an existing OpenSSH configuration file",
-                        )
-                    })
-            })
-            .transpose()?;
-        let engine = podbag::swarm::Engine::new(&podbag::paths::dirs()?);
-        podbag::swarm::remote::add(&engine, &name, &destination, config)
-    })();
-    match result {
-        Ok(id) => {
-            println!("{id}");
-            0
-        }
-        Err(e) => image::report(&e),
-    }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn swarm(_cmd: args::SwarmCmd) -> i32 {
-    unsupported()
 }
 
 /// `podbag cri serve`.

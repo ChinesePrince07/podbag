@@ -603,6 +603,9 @@ pub(super) fn run(
     let mut resolver = None;
     let mut attach = |pid: u32| {
         super::net::attach(spec, &addresses, session, pid)?;
+        if spec.own_netns() {
+            crate::swarm::peer::restore_endpoints(dirs, &spec.id, pid)?;
+        }
         if let Some(upstream) = dns_upstream.take() {
             resolver = Some(super::dns::Resolver::start(
                 dirs,
@@ -676,8 +679,25 @@ pub(super) fn run(
         driver_mounts.release();
         return failed(status, e);
     }
+    // Standalone overlays use an allocator address. Service sandboxes can also
+    // publish host-mode ports from inside their own namespace.
+    let relay_target = if !spec.publish.is_empty()
+        && addresses.is_empty()
+        && matches!(spec.namespaces.net, crate::spec::Namespace::Join { .. })
+    {
+        crate::swarm::peer::primary_ipv4(dirs, &spec.id).map(|addr| {
+            Some((
+                addr.unwrap_or(std::net::Ipv4Addr::LOCALHOST),
+                Some(child.pid),
+            ))
+        })
+    } else {
+        Ok(addresses.first().map(|(_, ip)| (ip.ipv4, session)))
+    };
     // Published ports: bound now, so a taken port fails the start.
-    let published = match super::proxy::open(&spec.publish) {
+    let (published, relay_target) = match relay_target
+        .and_then(|target| super::proxy::open(&spec.publish).map(|ports| (ports, target)))
+    {
         Ok(p) => p,
         Err(e) => {
             // SAFETY: killing our own child; nothing is published for it.
@@ -765,9 +785,7 @@ pub(super) fn run(
             }
         };
     }
-    let relays = addresses
-        .first()
-        .map(|(_, ip)| super::proxy::serve(published, ip.ipv4, session));
+    let relays = relay_target.map(|(ip, ns)| super::proxy::serve(published, ip, ns));
 
     let echo = io
         .outputs

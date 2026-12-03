@@ -923,6 +923,22 @@ impl ContainerHandle {
         aliases: &[String],
         addresses: crate::network::FixedAddresses,
     ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let dirs = paths::dirs()?;
+            if crate::swarm::peer::standalone_network(&dirs, network)? {
+                crate::swarm::peer::attach(
+                    &dirs,
+                    &self.id,
+                    &self.info()?.name,
+                    network,
+                    aliases,
+                    addresses,
+                    true,
+                )?;
+                return Ok(());
+            }
+        }
         crate::network::AttachmentChange::Connect {
             aliases: aliases.to_vec(),
             addresses,
@@ -932,6 +948,13 @@ impl ContainerHandle {
 
     /// Leave a secondary bridge network. The primary interface stays connected.
     pub fn disconnect(&self, network: &str) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let dirs = paths::dirs()?;
+            if crate::swarm::peer::standalone_network(&dirs, network)? {
+                return crate::swarm::peer::detach(&dirs, &self.id, Some(network));
+            }
+        }
         crate::network::AttachmentChange::Disconnect.run(&self.id, network)
     }
 
@@ -984,7 +1007,9 @@ impl ContainerHandle {
         if let Ok(spec) = state::read_config(&dirs, &self.id) {
             crate::volume::plugin::release(&dirs, &spec)?;
         }
-        if state::remove_container_dir(&dirs, &self.id).is_ok() {
+        #[cfg(target_os = "linux")]
+        crate::swarm::peer::detach(&dirs, &self.id, None)?;
+        if state::remove_container_files(&dirs, &self.id).is_ok() {
             return Ok(());
         }
         // Files the container's users created (subordinate IDs when rootless).
