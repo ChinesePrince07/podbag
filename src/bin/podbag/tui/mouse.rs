@@ -10,7 +10,7 @@ use ratatui::layout::{Position, Rect};
 use std::time::{Duration, Instant};
 
 /// Two clicks on a row within this time open it.
-const DOUBLE_CLICK: Duration = Duration::from_millis(500);
+pub(super) const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 /// Lines of text one wheel step scrolls.
 const WHEEL_LINES: usize = 3;
 
@@ -18,6 +18,7 @@ const WHEEL_LINES: usize = 3;
 #[derive(Debug, Clone, Default)]
 pub struct Areas {
     pub tabs: Vec<(Rect, Kind)>,
+    pub tools: Vec<(Rect, KeyEvent)>,
     pub pages: Vec<(Rect, super::dashboard::Page)>,
     /// The engine's name in the header.
     pub engine: Option<Rect>,
@@ -39,6 +40,8 @@ pub fn hint_key(hint: &str) -> Option<KeyEvent> {
         "Tab" => KeyCode::Tab,
         "F2" => KeyCode::F(2),
         "F3" => KeyCode::F(3),
+        "F5" => KeyCode::F(5),
+        "F9" => KeyCode::F(9),
         _ => {
             let mut chars = hint.chars();
             match (chars.next(), chars.next()) {
@@ -101,6 +104,11 @@ impl App {
     }
 
     fn click_list(&mut self, p: Position, at: Instant) -> Effect {
+        if matches!(self.mode, Mode::List)
+            && let Some((_, key)) = self.areas.tools.iter().find(|(r, _)| r.contains(p))
+        {
+            return self.on_key(*key);
+        }
         if let Some((_, page)) = self.areas.pages.iter().find(|(r, _)| r.contains(p)) {
             return Effect::Page(*page);
         }
@@ -197,6 +205,103 @@ mod tests {
         let s = screen(&mut app, 80, 24);
         click(&mut app, find(&s, "4 Networks"), Instant::now());
         assert_eq!(app.tab, Kind::Networks);
+    }
+
+    #[test]
+    fn wide_cards_and_page_shortcuts_use_the_visible_hit_areas() {
+        let mut app = sample();
+        screen(&mut app, 128, 31);
+        let card = app
+            .areas
+            .tabs
+            .iter()
+            .find(|(_, k)| *k == Kind::Images)
+            .unwrap()
+            .0;
+        click(
+            &mut app,
+            (card.right() - 1, card.bottom() - 1),
+            Instant::now(),
+        );
+        assert_eq!(app.tab, Kind::Images);
+        let shown = screen(&mut app, 128, 31);
+        let rows = app.areas.rows.unwrap().0;
+        let (x, _) = find(&shown, "sha256:");
+        assert!(x >= rows.right(), "the inspector belongs beside the table");
+        assert_eq!(
+            click(&mut app, find(&shown, "F7 Migrate"), Instant::now()),
+            Effect::Page(super::super::dashboard::Page::Migration)
+        );
+        screen(&mut app, 40, 10);
+        assert!(app.areas.pages.is_empty());
+        assert!(app.areas.tabs.iter().all(|(rect, _)| rect.right() <= 40));
+    }
+
+    #[test]
+    fn workflow_buttons_follow_the_tab_engine_and_terminal_width() {
+        use super::super::dashboard::{Page, Workflow};
+        let mut app = sample();
+        app.on_key(key('2'));
+        for (w, h) in [(128, 32), (80, 24)] {
+            let shown = screen(&mut app, w, h);
+            for (label, action) in [
+                ("R Run container", Workflow::Run),
+                ("I Image details", Workflow::BrowseImage),
+                ("S Scan image", Workflow::Scan),
+                ("M Import from Docker", Workflow::Import),
+            ] {
+                assert_eq!(
+                    click(&mut app, find(&shown, label), Instant::now()),
+                    Effect::Workflow(action)
+                );
+            }
+            for (label, page) in [
+                ("F10 Models", Page::Models),
+                ("F11 Extensions", Page::Extensions),
+                ("F12 Builders", Page::Builders),
+            ] {
+                assert_eq!(
+                    click(&mut app, find(&shown, label), Instant::now()),
+                    Effect::Page(page)
+                );
+            }
+        }
+        app.engine = "docker".into();
+        assert!(!screen(&mut app, 80, 24).contains("Import from Docker"));
+        assert_eq!(app.on_key(key('M')), Effect::None);
+        app.search = "no matching image".into();
+        assert!(!screen(&mut app, 80, 24).contains("I Image details"));
+        assert_eq!(app.on_key(key('R')), Effect::None);
+        app.on_key(key('4'));
+        assert_eq!(app.on_key(key('R')), Effect::None);
+    }
+
+    #[test]
+    fn sleeping_vm_hides_stale_objects_and_links_to_settings() {
+        let mut app = sample();
+        app.vm_info =
+            Some(serde_json::json!({"state":"stopped", "next":{"cpus":4, "memoryMiB":4096}}));
+        let shown = screen(&mut app, 128, 31);
+        assert!(
+            shown.contains("4 vCPU") && shown.contains("4096 MiB"),
+            "{shown}"
+        );
+        assert!(shown.contains("offline") && shown.contains('—'), "{shown}");
+        assert!(!shown.contains("nginx:alpine"));
+        assert!(app.current().is_none());
+        assert_eq!(
+            click(&mut app, find(&shown, "F9 · Settings"), Instant::now()),
+            Effect::Page(super::super::dashboard::Page::Settings)
+        );
+        assert_eq!(
+            click(&mut app, find(&shown, "V Start VM"), Instant::now()),
+            Effect::Workflow(super::super::dashboard::Workflow::StartVm)
+        );
+        app.vm_info = Some(serde_json::json!({"state":"not set up"}));
+        assert!(!screen(&mut app, 80, 24).contains("V Start VM"));
+        assert_eq!(app.on_key(key('V')), Effect::None);
+        app.vm_info = Some(serde_json::json!({"state":"running"}));
+        assert!(screen(&mut app, 128, 31).contains("nginx:alpine"));
     }
 
     #[test]

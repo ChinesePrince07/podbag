@@ -1,18 +1,19 @@
 //! Terminal lists, editable fields and progress screens for dashboard actions.
 use super::preferences::Appearance;
 use podbag::client::ApiError;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind,
+};
 use ratatui::{
     DefaultTerminal,
-    layout::{Constraint, Layout},
-    style::{Modifier, Style},
-    widgets::{Block, Borders, List, ListState, Paragraph, Wrap},
+    layout::{Constraint, Flex, Layout, Margin, Position, Rect},
+    widgets::{List, ListState, Paragraph, Wrap},
 };
 use std::{
     collections::BTreeSet,
     io::{self, Write},
     sync::mpsc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub enum Error {
@@ -44,6 +45,26 @@ pub struct Screen<'a> {
     pub history: &'a mut super::session::History,
     pub notices: &'a mut super::session::Notices,
     pub cluster: &'a mut super::local_kubernetes::Job,
+}
+
+/// Keep forms readable on a large screen and use all available room on a small one.
+pub(super) fn dialog_area(f: &mut ratatui::Frame, theme: super::theme::Theme) -> Rect {
+    let area = f.area();
+    f.buffer_mut().set_style(area, theme.canvas);
+    let [header, body] = Layout::vertical([
+        Constraint::Length(u16::from(area.height >= 14)),
+        Constraint::Fill(1),
+    ])
+    .areas(area);
+    f.render_widget(Paragraph::new(" podbag ").style(theme.bar), header);
+    let body = body.inner(Margin::new(
+        u16::from(area.width >= 80),
+        u16::from(area.height >= 20),
+    ));
+    let [panel] = Layout::horizontal([Constraint::Length(body.width.min(108))])
+        .flex(Flex::Center)
+        .areas(body);
+    panel
 }
 
 fn input_event() -> Result<Event> {
@@ -144,15 +165,19 @@ impl Screen<'_> {
         let mut query = String::new();
         let mut chosen = BTreeSet::new();
         let mut state = ListState::default();
-        let style = self.look.style();
+        let mut last_click = None;
+        let mut list_area = Rect::default();
+        let mut accept = Rect::default();
+        let mut back = Rect::default();
+        let theme = self.look.palette();
         loop {
             let visible = rows(&query.to_lowercase())?;
             cursor = cursor.min(visible.len().saturating_sub(1));
             state.select((!visible.is_empty()).then_some(cursor));
             let hints = if multi {
-                "↑↓  Space ✓   Enter ↵   Esc ←"
+                "↑↓  Space ✓   "
             } else {
-                "↑↓   Enter ↵   Esc ←"
+                "↑↓   "
             };
             let items: Vec<_> = visible
                 .iter()
@@ -165,13 +190,14 @@ impl Screen<'_> {
                 })
                 .collect();
             self.terminal.draw(|f| {
+                let panel = dialog_area(f, theme);
                 let [body, foot] =
-                    Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(f.area());
+                    Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(panel);
                 let heading = Paragraph::new(title)
                     .wrap(Wrap { trim: false })
-                    .style(style);
+                    .style(theme.title());
                 let height = heading
-                    .line_count(body.width.saturating_sub(2).max(1))
+                    .line_count(body.width.saturating_sub(4).max(1))
                     .min(u16::MAX as usize) as u16;
                 let (block, body) = if height > 1 {
                     let [top, list] = Layout::vertical([
@@ -180,10 +206,11 @@ impl Screen<'_> {
                     ])
                     .areas(body);
                     f.render_widget(heading, top);
-                    (Block::bordered().style(style), list)
+                    (theme.panel(), list)
                 } else {
-                    (Block::bordered().style(style).title(title), body)
+                    (theme.dialog(title), body)
                 };
+                list_area = block.inner(body);
                 if items.is_empty() {
                     f.render_widget(
                         Paragraph::new(self.look.text("empty.search").replace("{q}", &query))
@@ -195,54 +222,111 @@ impl Screen<'_> {
                         List::new(items)
                             .block(block)
                             .highlight_symbol("› ")
-                            .highlight_style(Style::new().add_modifier(Modifier::REVERSED)),
+                            .highlight_style(theme.selected),
                         body,
                         &mut state,
                     )
                 }
+                let controls = ["Enter ↵", "Esc ←"];
+                let hints = format!(" {hints}");
+                let width = |text: &str| ratatui::text::Span::raw(text).width() as u16;
+                accept = Rect::new(foot.x + width(&hints), foot.y, width(controls[0]), 1)
+                    .intersection(foot);
+                back =
+                    Rect::new(accept.right() + 3, foot.y, width(controls[1]), 1).intersection(foot);
                 f.render_widget(
-                    Paragraph::new(format!("{hints}   / {query}")).style(style),
+                    Paragraph::new(format!(
+                        "{hints}{}   {}   / {query}",
+                        controls[0], controls[1]
+                    ))
+                    .style(theme.bar),
                     foot,
                 );
             })?;
             if live && !event::poll(Duration::from_millis(800))? {
                 continue;
             }
-            match self.next_event()? {
-                Event::Key(KeyEvent { code, .. }) => match code {
-                    KeyCode::Up => cursor = cursor.saturating_sub(1),
-                    KeyCode::Down => cursor = cursor.saturating_add(1),
-                    KeyCode::PageUp => cursor = cursor.saturating_sub(10),
-                    KeyCode::PageDown => cursor = cursor.saturating_add(10),
-                    KeyCode::Home => cursor = 0,
-                    KeyCode::End => cursor = usize::MAX,
-                    KeyCode::Backspace => {
-                        query.pop();
-                        cursor = 0
-                    }
-                    KeyCode::Char(' ') if multi => {
-                        if let Some((i, _)) = visible.get(cursor)
-                            && !chosen.remove(i)
-                        {
-                            chosen.insert(*i);
-                        }
-                    }
-                    KeyCode::Enter if multi && !chosen.is_empty() => {
-                        return Ok(chosen.into_iter().collect());
-                    }
-                    KeyCode::Enter => {
-                        if let Some((i, _)) = visible.get(cursor) {
-                            return Ok(vec![*i]);
-                        }
-                    }
-                    KeyCode::Char(c) => {
-                        query.push(c);
-                        cursor = 0
-                    }
-                    _ => {}
-                },
+            let code = match self.next_event()? {
+                Event::Key(key) => {
+                    last_click = None;
+                    key.code
+                }
                 Event::Paste(s) => {
                     query.push_str(&s);
+                    cursor = 0;
+                    last_click = None;
+                    continue;
+                }
+                Event::Mouse(mouse) => {
+                    let pos = Position::new(mouse.column, mouse.row);
+                    match mouse.kind {
+                        MouseEventKind::Down(MouseButton::Left) if accept.contains(pos) => {
+                            KeyCode::Enter
+                        }
+                        MouseEventKind::Down(MouseButton::Left) if back.contains(pos) => {
+                            return Err(Error::Back);
+                        }
+                        MouseEventKind::ScrollDown | MouseEventKind::ScrollUp
+                            if list_area.contains(pos) =>
+                        {
+                            last_click = None;
+                            if mouse.kind == MouseEventKind::ScrollDown {
+                                KeyCode::Down
+                            } else {
+                                KeyCode::Up
+                            }
+                        }
+                        MouseEventKind::Down(MouseButton::Left) if list_area.contains(pos) => {
+                            let row = state.offset() + usize::from(pos.y - list_area.y);
+                            let Some((id, _)) = visible.get(row) else {
+                                continue;
+                            };
+                            cursor = row;
+                            if multi {
+                                KeyCode::Char(' ')
+                            } else {
+                                let now = Instant::now();
+                                let twice = last_click.is_some_and(|(prev, time)| {
+                                    prev == *id
+                                        && now.duration_since(time) <= super::mouse::DOUBLE_CLICK
+                                });
+                                last_click = Some((*id, now));
+                                if twice { KeyCode::Enter } else { continue }
+                            }
+                        }
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            match code {
+                KeyCode::Up => cursor = cursor.saturating_sub(1),
+                KeyCode::Down => cursor = cursor.saturating_add(1),
+                KeyCode::PageUp => cursor = cursor.saturating_sub(10),
+                KeyCode::PageDown => cursor = cursor.saturating_add(10),
+                KeyCode::Home => cursor = 0,
+                KeyCode::End => cursor = usize::MAX,
+                KeyCode::Backspace => {
+                    query.pop();
+                    cursor = 0
+                }
+                KeyCode::Char(' ') if multi => {
+                    if let Some((i, _)) = visible.get(cursor)
+                        && !chosen.remove(i)
+                    {
+                        chosen.insert(*i);
+                    }
+                }
+                KeyCode::Enter if multi && !chosen.is_empty() => {
+                    return Ok(chosen.into_iter().collect());
+                }
+                KeyCode::Enter => {
+                    if let Some((i, _)) = visible.get(cursor) {
+                        return Ok(vec![*i]);
+                    }
+                }
+                KeyCode::Char(c) => {
+                    query.push(c);
                     cursor = 0
                 }
                 _ => {}
@@ -266,7 +350,7 @@ impl Screen<'_> {
     ) -> Result<String> {
         let mut value: Vec<char> = initial.chars().collect();
         let mut cursor = value.len();
-        let style = self.look.style();
+        let theme = self.look.palette();
         loop {
             let mut display: String = value
                 .iter()
@@ -289,12 +373,10 @@ impl Screen<'_> {
                 "Enter ↵   Esc ←"
             };
             self.terminal.draw(|f| {
+                let panel = dialog_area(f, theme);
                 let [body, foot] =
-                    Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(f.area());
-                let block = Block::default()
-                    .borders(Borders::ALL)
-                    .style(style)
-                    .title(title);
+                    Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(panel);
+                let block = theme.dialog(title);
                 let inner = block.inner(body);
                 let before: String = value[..cursor].iter().collect();
                 let height = Paragraph::new(before)
@@ -312,7 +394,7 @@ impl Screen<'_> {
                         )),
                     body,
                 );
-                f.render_widget(Paragraph::new(hint).style(style), foot);
+                f.render_widget(Paragraph::new(format!(" {hint}")).style(theme.bar), foot);
             })?;
             match self.next_event()? {
                 Event::Key(k) => match k.code {
@@ -378,19 +460,17 @@ impl Screen<'_> {
         let hint = format!(" ↑↓   y {}   Enter ↵   Esc ← ", self.t("action.copy"));
         loop {
             self.terminal.draw(|f| {
-                let block = Block::default()
-                    .borders(Borders::ALL)
-                    .title(title)
-                    .title_bottom(hint.as_str())
-                    .style(self.look.style());
-                let rect = block.inner(f.area());
+                let theme = self.look.palette();
+                let area = dialog_area(f, theme);
+                let block = theme.dialog(title).title_bottom(hint.as_str());
+                let rect = block.inner(area);
                 let p = Paragraph::new(body).wrap(Wrap { trim: false });
                 scroll = scroll.min(
                     p.line_count(rect.width.max(1))
                         .saturating_sub(rect.height as usize)
                         .min(u16::MAX as usize) as u16,
                 );
-                f.render_widget(p.block(block).scroll((scroll, 0)), f.area());
+                f.render_widget(p.block(block).scroll((scroll, 0)), area);
             })?;
             if let Event::Key(k) = self.next_event()? {
                 match k.code {
@@ -452,11 +532,13 @@ impl Screen<'_> {
             let mut cancelled = false;
             loop {
                 self.terminal.draw(|f| {
+                    let theme = self.look.palette();
+                    let area = dialog_area(f, theme);
                     f.render_widget(
                         Paragraph::new(phase.as_str())
                             .wrap(Wrap { trim: false })
-                            .block(Block::bordered().title(title).style(self.look.style())),
-                        f.area(),
+                            .block(theme.dialog(title)),
+                        area,
                     )
                 })?;
                 if let Some(stop) = cancel
