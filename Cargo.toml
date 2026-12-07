@@ -1,6 +1,6 @@
 [package]
 name = "podbag"
-version = "0.4.1"
+version = "0.5.2"
 edition = "2024"
 description = "A container engine with no daemon, in one static binary, that stores images file by file"
 license = "Apache-2.0"
@@ -89,6 +89,14 @@ objc2-foundation = "0.3"
 objc2-virtualization = "0.3.2"
 block2 = "0.6"
 dispatch2 = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Security",
+    "Win32_System_ApplicationInstallationAndServicing",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
 
 [profile.release]
 opt-level = "s"

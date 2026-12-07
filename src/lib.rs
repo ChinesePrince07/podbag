@@ -47,6 +47,9 @@ pub mod health;
 pub mod helper;
 #[doc(hidden)]
 pub mod id;
+#[cfg(any(target_os = "linux", windows))]
+#[doc(hidden)]
+pub mod idle;
 #[doc(hidden)]
 pub mod idmap;
 #[doc(hidden)]
@@ -98,7 +101,7 @@ pub mod store;
 #[cfg(unix)]
 #[doc(hidden)]
 pub mod swarm;
-/// `podbag upgrade`: replace this program with a release from GitHub.
+/// Upgrade the CLI and an installed Desktop package from a GitHub release.
 pub mod upgrade;
 /// The macOS VM's shared parts (and, on Linux, the guest's init and agent).
 #[doc(hidden)]

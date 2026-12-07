@@ -299,6 +299,8 @@ pub enum Cmd {
         cmd: SwarmCmd,
     },
     #[command(skip)]
+    // Only the Linux program runs it; the macOS and Windows programs send the words to it.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     ExtendedNetwork(SwarmOptions),
     /// Manage Swarm services and their tasks
     #[command(disable_help_flag = true)]
@@ -372,10 +374,10 @@ pub enum Cmd {
         #[arg(allow_hyphen_values = true, trailing_var_arg = true)]
         args: Vec<String>,
     },
-    /// Replace podbag with a newer release from GitHub
+    /// Upgrade the CLI and any installed Podbag Desktop package
     ///
-    /// The download must match the release's SHA256SUMS before it runs; the old program
-    /// stays as podbag.old.
+    /// Downloads are checked against the release's SHA256SUMS. The previous standalone
+    /// CLI stays as podbag.old.
     Upgrade {
         /// Only say whether a newer release exists
         #[arg(long)]
@@ -718,14 +720,14 @@ pub enum SystemCmd {
     /// Serve the Docker Engine API on a Unix socket, for the docker CLI
     ///
     /// Point the CLI at it with DOCKER_HOST=unix://<socket>. Containers do not depend on
-    /// the service; it ends after --timeout seconds without a connection.
+    /// the service. The default Linux endpoint sleeps after 60 seconds without work.
     Service {
         /// The socket (default: docker.sock in the podbag runtime directory)
         #[arg(long)]
         socket: Option<std::path::PathBuf>,
         /// End after this many seconds without a connection (0: never)
-        #[arg(long, default_value_t = 60)]
-        timeout: u64,
+        #[arg(long)]
+        timeout: Option<u64>,
         /// Print systemd units that start the service on the first connection
         #[arg(long)]
         print_units: bool,
@@ -741,6 +743,8 @@ pub enum SystemCmd {
         /// Connect to this existing Unix socket
         #[arg(long)]
         socket: Option<std::path::PathBuf>,
+        #[arg(long, hide = true, conflicts_with = "socket")]
+        observe: bool,
     },
     /// Where the docker command goes, and switch it to podbag or back
     Docker {
