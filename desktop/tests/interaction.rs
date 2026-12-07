@@ -2,6 +2,7 @@
 //! container actions, dialogs, the pull panel, languages, search and logs.
 
 use podbag_desktop::app::{KubeKind, Tab};
+use podbag_desktop::icons::Icon;
 use podbag_desktop::views::{detail, pull, resources, settings, settings_search, training};
 use podbag_desktop::{Desktop, Options, Page, dialogs, shell};
 use podbag_desktop_core::mock::{Options as MockOptions, Scenario};
@@ -64,6 +65,27 @@ fn key(h: &mut H, k: NamedKey) {
 }
 
 #[test]
+fn terraform_runs_the_selected_project_from_the_sidebar() {
+    let mut h = window();
+    let nav = shell::nav_id(Page::Terraform);
+    let row = h.hitbox(nav).expect("Terraform sidebar item");
+    assert!(h.scene().layers.iter().flat_map(|l| &l.icons).any(|i| {
+        i.icon == Icon::Terraform.id() && row.contains(podbag_ui::Point::new(i.rect.x, i.rect.y))
+    }));
+    h.click_id(nav);
+    h.click_id(Id::of("tf-path"));
+    type_text(&mut h, "/tmp/example project");
+    for action in ["init", "validate", "plan"] {
+        h.click_id(Id::of(("terraform", action)));
+        wake(&mut h);
+        assert!(h.shows(&format!("terraform {action} · /tmp/example project")));
+        for value in ["657.12 MiB", "328.64 MiB", "328.48 MiB", "50.0%"] {
+            assert!(h.shows(value), "missing mirror metric: {value}");
+        }
+    }
+}
+
+#[test]
 fn every_view_is_reached_from_the_sidebar_and_history_goes_back() {
     let h = start_window(MockOptions::default());
     assert_eq!(app(&h).page, Page::Migrate, "Migrate is the start page");
@@ -76,6 +98,7 @@ fn every_view_is_reached_from_the_sidebar_and_history_goes_back() {
         Page::Images,
         Page::Volumes,
         Page::Networks,
+        Page::Terraform,
         Page::Models,
         Page::Training,
         Page::Migrate,

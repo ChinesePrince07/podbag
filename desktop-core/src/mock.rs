@@ -2301,6 +2301,23 @@ impl Api for Mock {
         Ok(())
     }
 
+    fn terraform(
+        &self,
+        _token: u64,
+        path: &str,
+        version: &str,
+        action: crate::terraform::Action,
+    ) -> Result<crate::terraform::Reply, String> {
+        use crate::terraform::{Action, MirrorUsage, Reply};
+        Ok(Reply {
+            log: format!("terraform {} · {path}", action.name()),
+            usage: (action == Action::Init && !version.is_empty()).then_some(MirrorUsage {
+                project_file_bytes: 344_522_752 * 2,
+                allocated_bytes: 336_532 * 1024,
+            }),
+        })
+    }
+
     /// Start fails when Ollama is `missing`; a run waits for the gate.
     fn models(&self, action: model_runner::Action) -> Result<Reply, Failure> {
         use model_runner::Action;

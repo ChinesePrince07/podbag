@@ -66,6 +66,7 @@ const VIEW_SHOTS: &[(&str, &[&str], f32)] = &[
         ],
         1200.,
     ),
+    ("terraform", &["nav terraform"], 1200.),
     ("models", &["nav models"], 1200.),
     (
         "models-report",
@@ -548,6 +549,16 @@ fn views(out: &Path, filter: &str, scale: f32) {
             for c in *commands {
                 h.view_mut().app.command(c);
                 h.repaint();
+            }
+            if *shot == "terraform" {
+                h.view_mut()
+                    .app
+                    .terraform
+                    .path
+                    .set_content("/projects/tokyo");
+                h.repaint();
+                h.click_id(podbag_ui::Id::of(("terraform", "init")));
+                h.message(podbag_desktop::Msg::Wake);
             }
             if *shot == "settings-builders" {
                 h.click_id(podbag_desktop::views::builders::row("local-builder"));
