@@ -28,7 +28,7 @@ let
     inherit version;
     src = ../swarmkit;
     proxyVendor = true;
-    vendorHash = "sha256-lGMDm6akUxfoqK0KyJiAisAvk1zYp85mMzRVcB+O5vA=";
+    vendorHash = "sha256-DRo4HBhCKBoijWw74j3DlpUgvE1WUCcSZxdx2JzdvKs=";
   }).goModules;
 
   podbag = pkgs.pkgsStatic.rustPlatform.buildRustPackage (common // {
