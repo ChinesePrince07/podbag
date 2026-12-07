@@ -115,6 +115,7 @@ The [README](../README.md) shows how to install podbag. This page shows what it 
   - [Where podbag is installed](#where-podbag-is-installed)
   - [After the update](#after-the-update)
   - [Limits](#limits-1)
+- [NixOS](#nixos)
 - [Requirements on Linux](#requirements-on-linux)
 - [AppArmor](#apparmor)
 
@@ -2960,6 +2961,41 @@ podbag upgrade --version 0.1.0  # install this release; the only way to go back
 
 - The download is checked against the release's `SHA256SUMS`, which comes from the same
   place. A signature with a release key is not checked yet.
+
+## NixOS
+
+Add Podbag to your system flake on x86-64 or ARM64:
+
+```nix
+inputs.podbag.url = "github:SteelCrab/podbag";
+```
+
+Include `podbag` in your flake's `outputs` arguments. Add the module and settings
+to the `modules` list of your existing `nixpkgs.lib.nixosSystem` configuration:
+
+```nix
+modules = [
+  podbag.nixosModules.default
+  {
+    programs.podbag.enable = true;
+    programs.podbag.desktop.enable = true; # Optional
+  }
+];
+```
+
+Apply the configuration with `sudo nixos-rebuild switch --flake .#HOSTNAME`,
+using your configuration's name. The module installs the CLI, shell completions,
+rootless networking tools, and optionally Podbag Desktop. NixOS normal users
+receive subordinate IDs by default. To try it from your login session:
+
+```sh
+podbag --version
+podbag run --rm --network none alpine echo hello
+```
+
+For updates, run `nix flake update podbag` in your configuration directory and
+repeat the rebuild. To run the packaged CLI on its own, use
+`nix run github:SteelCrab/podbag -- --version`.
 
 ## Requirements on Linux
 
