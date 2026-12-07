@@ -3057,7 +3057,7 @@ dependencies = [
 
 [[package]]
 name = "podbag"
-version = "0.4.1"
+version = "0.5.2"
 dependencies = [
  "auto-launch",
  "block2 0.6.2",
@@ -3097,11 +3097,12 @@ dependencies = [
  "tokio",
  "unicode-normalization",
  "ureq",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "podbag-desktop"
-version = "0.4.1"
+version = "0.5.2"
 dependencies = [
  "embed-resource",
  "gtk",

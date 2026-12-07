@@ -75,23 +75,34 @@ The [README](../README.md) shows how to install podbag. This page shows what it 
   - [Build the desktop app](#build-the-desktop-app)
   - [What is hidden](#what-is-hidden)
 - [Swarm mode](#swarm-mode)
+  - [Run Nginx on one node](#run-nginx-on-one-node)
+  - [Manage a mixed Swarm](#manage-a-mixed-swarm)
+  - [Docker Engine nodes in the same Swarm](#docker-engine-nodes-in-the-same-swarm)
+  - [When a node stops](#when-a-node-stops)
+  - [Existing file-backed manager and Docker API](#existing-file-backed-manager-and-docker-api)
   - [Enroll a worker](#enroll-a-worker)
   - [Distribute replicas across workers](#distribute-replicas-across-workers)
-  - [What it is](#what-it-is)
   - [How it runs without a daemon](#how-it-runs-without-a-daemon)
   - [Networks and ports](#networks-and-ports)
   - [Secrets and configs](#secrets-and-configs)
-  - [What does not work](#what-does-not-work-1)
+  - [Limits of the file-backed manager](#limits-of-the-file-backed-manager)
 - [Kubernetes](#kubernetes)
   - [Start it](#start-it-1)
   - [How pods run](#how-pods-run)
+  - [Runtime handlers](#runtime-handlers)
   - [What works](#what-works-1)
-  - [What does not work](#what-does-not-work-2)
+  - [Security profiles](#security-profiles)
+  - [Checkpoints](#checkpoints)
+  - [What does not work](#what-does-not-work-1)
 - [macOS](#macos)
   - [The VM](#the-vm)
   - [Commands and files](#commands-and-files)
+  - [VM storage on macOS](#vm-storage-on-macos)
+  - [File sharing](#file-sharing)
+  - [Synchronized shares](#synchronized-shares)
   - [Registry logins](#registry-logins)
   - [Resources](#resources)
+  - [The VM's network](#the-vms-network)
   - [docker CLI, Compose and buildx](#docker-cli-compose-and-buildx)
   - [Ports, disk and memory](#ports-disk-and-memory)
   - [Build it yourself](#build-it-yourself)
@@ -104,6 +115,7 @@ The [README](../README.md) shows how to install podbag. This page shows what it 
   - [Where podbag is installed](#where-podbag-is-installed)
   - [After the update](#after-the-update)
   - [Limits](#limits-1)
+- [NixOS](#nixos)
 - [Requirements on Linux](#requirements-on-linux)
 - [AppArmor](#apparmor)
 
@@ -157,7 +169,7 @@ podbag engine list container                 # dashboard operations, as JSON
 podbag kube list pod --context dev           # Kubernetes resources, with kubectl
 podbag tutorial status                       # the volume and HTTP tutorial
 podbag system docker use                     # point the docker command at podbag
-podbag upgrade                               # install the latest release
+podbag upgrade                               # update the CLI and installed Desktop
 ```
 
 ## Coding task sandboxes
@@ -980,7 +992,10 @@ still apply. Each enabled container keeps its shim process to serve these reques
 - `podbag system service` serves the Docker Engine API on a Unix socket: version 1.47,
   and clients down to 1.24.
 - It is not a daemon: containers do not depend on it.
-- It stops after 60 seconds without a connection (`--timeout`; `0` means never).
+- The default Linux service sleeps after 60 seconds without engine work. Running
+  containers and active commands keep it awake. The next Podbag command wakes it.
+- Set `PODBAG_ENGINE_IDLE` in seconds before starting the default Linux service (`0`
+  disables sleep). An explicit `--timeout` measures time without open connections.
 
 ```sh
 podbag system service &         # without root
@@ -1207,8 +1222,8 @@ podbag tui --engine unix:///run/kiri/docker.sock
 
 - podbag's own socket:
   - Linux: `$XDG_RUNTIME_DIR/podbag/docker.sock` (as root: `/run/podbag/docker.sock`).
-    When nothing answers, they start `podbag system service`. It stops a minute after the
-    last client.
+    A command starts the API service on demand. Desktop and TUI background refreshes
+    let the service sleep while it is idle.
   - macOS: `~/.podbag/run/docker.sock`. The TUI starts the VM when it is off. The desktop
     app asks first, with a Start VM button.
   - Windows: the TUI and Desktop use `podbag.exe system dial-stdio` to reach the WSL engine.
@@ -1913,7 +1928,7 @@ in each Desktop session.
   window opens, at most once a day. While the window is closed, it asks nothing.
   - Update podbag first updates a separate terminal podbag (for example from
     `install.sh`) with `podbag upgrade --yes --version <latest>`. When its folder needs
-    administrator rights, the app shows the command (`sudo <path> upgrade`) with Copy,
+    administrator rights, the app shows the CLI upgrade command with Copy,
     Open terminal and Update the app now.
   - Then an app from a release package installs its new package and starts again. The
     package carries the app's own podbag, so both change together.
@@ -2125,14 +2140,7 @@ A rootless node can run services on one host. Cross-host service networks and
 the ingress routing mesh require rootful Linux nodes. For example, publishing
 `18080:80` on a service makes port 18080 available on a worker even when
 the task runs on the other node. Podbag nodes support separate control and data
-addresses. For encrypted mixed overlays, use a Docker Engine with the IPv4
-IPsec fix, such as 29.4.2. Set the Docker node's data address to its control
-address. The Podbag node can advertise a separate data address.
-
-Docker Engine 29.1.3 uses the older four-byte IPv4 calculation. When using
-encrypted overlays with this release, set `PODBAG_SWARM_LEGACY_IPV4_SPI=1`
-in the environment of each Podbag node before starting it. All peers on the
-encrypted network must use the same calculation.
+addresses.
 
 Podbag mounts Swarm secrets and configs read-only from tmpfs. A rootless worker
 maps file owners through its configured subordinate UID and GID ranges.
@@ -2160,6 +2168,10 @@ On a rootful node, create an attachable overlay for standalone containers.
 Use `podbag network connect` and `podbag network disconnect` to change a
 standalone container's attachments. A stopped container receives its configured
 endpoints when it starts. Service-only overlays reject manual attachments.
+A container created with `--network <overlay>` keeps that network until it is
+removed.
+When a bridge network and an overlay have the same name, `network rm` needs
+the network ID.
 
 ```sh
 podbag network create --driver overlay --attachable app
@@ -2191,6 +2203,43 @@ namespaces on Linux. It checks both manager and worker pairings. It also pauses
 the leader in a three-manager cluster, checks that the other managers can
 commit a change, and verifies that the returning manager receives that change.
 The host needs sudo, dockerd, the Docker CLI, curl and jq.
+
+### Docker Engine nodes in the same Swarm
+
+Podbag nodes and Docker Engine nodes use the same SwarmKit protocol. Each one
+can be a manager or a worker of a cluster that the other one created.
+
+- Join with the token and address that the manager prints: `podbag swarm join`
+  on a Podbag node, `docker swarm join` on a Docker node.
+- A manager of either kind schedules tasks on both kinds of worker. Raft copies
+  the cluster state to every manager.
+- Plain overlays and the ingress routing mesh work between the two kinds of
+  node. The data path port must be the same on every node.
+- For encrypted mixed overlays, use a Docker Engine with the IPv4 IPsec fix,
+  such as 29.4.2. Set the Docker node's data address to its control address.
+  The Podbag node can advertise a separate data address.
+- Docker Engine 29.1.3 uses the older four-byte IPv4 calculation. When using
+  encrypted overlays with this release, set `PODBAG_SWARM_LEGACY_IPV4_SPI=1`
+  in the environment of each Podbag node before starting it. All peers on the
+  encrypted network must use the same calculation.
+
+### When a node stops
+
+- **A manager.** A cluster with three managers continues when one stops: the
+  other two elect a leader. The returning manager receives the missed changes.
+  With one or two managers, a stopped manager stops all changes. When most
+  managers are lost for good, run `podbag swarm init --force-new-cluster` on a
+  remaining manager. It keeps the services and makes a one-manager cluster.
+- **A worker.** The manager marks a worker `down` about 15 seconds after its
+  last heartbeat. It then starts the worker's tasks on other nodes that meet the
+  service's constraints. `podbag node ls` shows the state.
+- **A worker that never returns.** Remove it with `podbag node rm <node>`.
+  The manager releases its tasks and overlay addresses.
+- **A worker that lost only its connection.** Its containers continue to run
+  until it connects again. Then it removes the tasks that the manager replaced.
+  For a short time, a service can have more running containers than replicas.
+  A worker removed with `node rm` cannot connect again: run
+  `podbag swarm leave` on it, which removes its tasks, and join it again.
 
 ### Existing file-backed manager and Docker API
 
@@ -2287,6 +2336,10 @@ docker service scale jobs=6
 
 ### How it runs without a daemon
 
+These three sections describe the file-backed manager. A node of a mixed Swarm
+(`podbag swarm init`) uses SwarmKit's own state, overlay networks with DNS, and
+secrets and configs on tmpfs, as [Manage a mixed Swarm](#manage-a-mixed-swarm) says.
+
 - Each task is an ordinary podbag container, named `<service>.<slot>.<task id>`, with
   Docker's swarm labels. `podbag ps` and `docker ps` show them.
 - A task restarts by the service's restart policy (`any`, `on-failure`, `none`), like any
@@ -2303,7 +2356,8 @@ docker service scale jobs=6
 
 ### Networks and ports
 
-- An `overlay` network is a podbag bridge network with the same name. The `ingress`
+- With the file-backed manager, an `overlay` network is a podbag bridge network with
+  the same name. The `ingress`
   network is one too. Tasks of a service without networks join `ingress`.
 - **As root**, a published port reaches every task: nftables rules send each new
   connection to a random task. It works from other hosts and from this host.
@@ -2317,7 +2371,7 @@ docker service scale jobs=6
 
 ### Secrets and configs
 
-- They are files under the data folder, readable only by their owner (`0600`; owned by
+- With the file-backed manager, they are files under the data folder, readable only by their owner (`0600`; owned by
   root as root). The API never returns a secret's data.
 - A task gets each one as a read-only file: secrets at `/run/secrets/<name>`, configs at
   their target. The mode, user and group come from the service (default `0444`, root).
@@ -2583,6 +2637,11 @@ spec:
 - The first command starts the VM in about half a second.
 - The VM powers off 60 seconds after the last container. `podbag vm set --idle` changes
   this.
+  - A command, a build or another Docker API request keeps it on while it runs.
+  - An app that only watches the events (Docker Desktop, an editor) does not keep it on.
+    Its connection stays open while the VM sleeps, and gets no events. When the VM starts
+    again, the connection closes, so the app connects again and watches the new VM.
+  - A request on a connection that stayed open starts the VM, and gets its answer.
 - With no container, only a small standby process runs (under 2 MiB).
 - This is the VM's sleep mode. The VM is powered off, not suspended: it keeps no memory,
   and the next container command starts it again. Podbag Desktop and the terminal
@@ -2820,6 +2879,12 @@ docker buildx build --load -t app .
   distribution. `vm rm` deletes its images, containers and volumes. A stop or a restart
   stops its containers.
 - `podbag vm status --json` gives the state, for apps.
+- After 60 seconds without a Podbag command, the `podbag` distribution enters `standby`
+  once its work has finished. The next engine command starts it again. Set
+  `PODBAG_VM_IDLE` in seconds (`0` disables sleep). Desktop and TUI can watch during
+  idle time. Other WSL distributions keep running.
+- Podbag keeps its WSL connection open while the engine is awake, allowing detached
+  containers to continue running between CLI commands.
 - WSL's CPUs and memory are set for all distributions at once, in
   `%UserProfile%\.wslconfig`. podbag does not change them, so there is no `vm set` on
   Windows.
@@ -2848,12 +2913,14 @@ podbag upgrade --version 0.1.0  # install this release; the only way to go back
 ```
 
 - `--yes` skips the question. Without a terminal, `upgrade` needs it.
-- `--check --json` prints `{"current", "latest", "newer"}`, for apps.
+- `--check --json` reports the CLI's `current` version, the release's `latest` version and
+  whether either component has a `newer` release. When Desktop is installed, `desktop`
+  gives its current version.
 
 ### How it works
 
 - It reads the latest release from GitHub's API, over HTTPS only.
-- It downloads this system's file and the release's `SHA256SUMS` next to podbag.
+- For a standalone CLI, it downloads this system's file and the release's `SHA256SUMS` next to podbag.
 - The file must match its SHA-256 sum. Nothing downloaded runs before that.
 - Then the new file must print the expected version (`podbag --version`). On macOS, it
   must also have a valid signature with the virtualization entitlement.
@@ -2866,20 +2933,33 @@ podbag upgrade --version 0.1.0  # install this release; the only way to go back
 - `install.sh` puts podbag in `/usr/local/bin`. Writing there needs root, so run
   `sudo podbag upgrade`. podbag says so, with the exact command (exit code 77).
 - On Windows, use an administrator terminal when podbag is in a protected folder.
-- The podbag inside a Podbag Desktop package (`podbag.app`, `/usr/lib/podbag-desktop`,
-  `Podbag Desktop` in Program Files) is not upgraded on its own: update the app in
-  Settings > Updates. `--check` still works.
-- The `podbag` command that Podbag Desktop installs runs the app's podbag: a link on
-  macOS and Linux, the app's folder in `Path` on Windows. So `podbag upgrade` there also
-  points to the app.
+- On Android ARM64, `podbag upgrade` updates the CLI using the Android release binary.
+- `podbag upgrade` also updates an installed Podbag Desktop release package. A separate
+  CLI and Desktop are checked independently. If one already has the target version, only
+  the other is downloaded. A CLI-only installation stays CLI-only.
+- When the terminal command comes from Desktop, updating the package also replaces its
+  bundled CLI. This works through the symlink installed on macOS and Linux.
+- Desktop packages are checked against the same release's `SHA256SUMS`. On Linux the
+  command runs the package manager with `sudo` when needed.
+- On macOS the CLI finds Podbag in Applications, including a renamed app. For a custom
+  installation, set `PODBAG_APP_DIR` to the directory containing the bundle, as with
+  `install.sh`. The CLI verifies the download and replaces the app in its existing location.
+- On Windows the CLI finds the installed MSI even in a custom folder. Windows on Arm
+  receives the ARM64 release, including when upgrading from an emulated x64 CLI.
+  A bundled Windows CLI starts
+  the installer after the command exits. Windows Installer supports in-place upgrades
+  to newer versions.
+- If the CLI update succeeds and the Desktop installation fails, repeat the original
+  `podbag upgrade` command, including `--version` if you specified it. This retries
+  the Desktop update for the same release. Reopen Desktop to use the updated app.
 
 ### After the update
 
 - macOS: the VM's guest is in the program, so the VM must restart to use the new one.
   `upgrade` restarts it at once when no container runs. Otherwise it says so: run
   `podbag vm restart` (the containers stop), or wait until the VM powers off when idle.
-- Linux: a `podbag system service` that started on demand ends when no client is
-  connected, and the next client starts the new one. A service with `--timeout 0` stays.
+- Linux: a `podbag system service` that started on demand ends when its active requests
+  finish, and the next command starts the new one. A service with `--timeout 0` stays.
   Running containers keep running, with their keeper.
 - Each build of podbag has its own keeper (`keeper-<build>.sock`). So after an update, the
   new program starts its own keeper at once, and starts stay fast. The old keeper watches
@@ -2890,6 +2970,41 @@ podbag upgrade --version 0.1.0  # install this release; the only way to go back
 
 - The download is checked against the release's `SHA256SUMS`, which comes from the same
   place. A signature with a release key is not checked yet.
+
+## NixOS
+
+Add Podbag to your system flake on x86-64 or ARM64:
+
+```nix
+inputs.podbag.url = "github:SteelCrab/podbag";
+```
+
+Include `podbag` in your flake's `outputs` arguments. Add the module and settings
+to the `modules` list of your existing `nixpkgs.lib.nixosSystem` configuration:
+
+```nix
+modules = [
+  podbag.nixosModules.default
+  {
+    programs.podbag.enable = true;
+    programs.podbag.desktop.enable = true; # Optional
+  }
+];
+```
+
+Apply the configuration with `sudo nixos-rebuild switch --flake .#HOSTNAME`,
+using your configuration's name. The module installs the CLI, shell completions,
+rootless networking tools, and optionally Podbag Desktop. NixOS normal users
+receive subordinate IDs by default. To try it from your login session:
+
+```sh
+podbag --version
+podbag run --rm --network none alpine echo hello
+```
+
+For updates, run `nix flake update podbag` in your configuration directory and
+repeat the rebuild. To run the packaged CLI on its own, use
+`nix run github:SteelCrab/podbag -- --version`.
 
 ## Requirements on Linux
 

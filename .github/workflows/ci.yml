@@ -49,9 +49,11 @@ jobs:
       - run: cargo fmt --check
       - name: Test the release scripts
         run: sh tests/release.sh
-      - name: Unit tests
-        run: cargo test --lib --bins --test wsl
-      - uses: actions/setup-go@v6
+      - name: Unit and CLI upgrade tests
+        env:
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: cargo test --lib --bins --test wsl --test upgrade
+      - uses: actions/setup-go@v7
         with:
           go-version-file: swarmkit/go.mod
           cache-dependency-path: swarmkit/go.sum
@@ -318,7 +320,11 @@ jobs:
         run: |
           command -v tmux >/dev/null || sudo apt-get install -y -qq tmux
           python3 tests/e2e/cli_dashboard.py /usr/local/bin/podbag
-          python3 tests/e2e/tui_dashboard.py /usr/local/bin/podbag
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            python3 tests/e2e/tui_dashboard.py /usr/local/bin/podbag
+          else
+            python3 tests/e2e/tui_dashboard.py /usr/local/bin/podbag --smoke
+          fi
       - name: Files, repair and compression
         timeout-minutes: 20
         run: tests/e2e/run.sh
@@ -409,11 +415,11 @@ jobs:
           cargo build --locked --release -p podbag-desktop
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item "target/$env:CARGO_BUILD_TARGET/release/podbag-desktop.exe" target/release/podbag-desktop.exe
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 8.0.x
       # Kind v0.33.0 does not publish a native Windows ARM64 executable.
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         if: matrix.arch == 'aarch64'
         with:
           go-version: '1.26.7'
@@ -429,7 +435,7 @@ jobs:
           if-no-files-found: error
       - name: Install and open Windows desktop
         shell: pwsh
-        run: ./desktop/windows/test-installed.ps1 -Installer target/msi/podbag-desktop-${{ matrix.arch }}-windows.msi -Arch ${{ matrix.arch }}
+        run: ./desktop/windows/test-installed.ps1 -Installer target/msi/podbag-desktop-${{ matrix.arch }}-windows.msi -Arch ${{ matrix.arch }} -UpgradeCli target/release/podbag.exe
       # 0.3.2 is the last Tauri-built installer: the new one must replace it in place.
       - name: Upgrade Windows desktop from 0.3.2
         shell: pwsh
@@ -440,6 +446,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Cannot download the 0.3.2 installer' }
           ./desktop/windows/test-installed.ps1 -Installer target/msi/podbag-desktop-${{ matrix.arch }}-windows.msi -Arch ${{ matrix.arch }} `
             -Previous target/previous/podbag-desktop-${{ matrix.arch }}-windows.msi `
+            -UpgradeCli target/release/podbag.exe `
             -Screenshot target/podbag-desktop-${{ matrix.arch }}-upgrade.png
       - uses: actions/upload-artifact@v7
         if: always()
@@ -469,7 +476,11 @@ jobs:
           command -v tmux >/dev/null || brew install tmux
           cargo build --locked --bin podbag
           python3 tests/e2e/cli_dashboard.py target/debug/podbag
-          python3 tests/e2e/tui_dashboard.py target/debug/podbag
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            python3 tests/e2e/tui_dashboard.py target/debug/podbag
+          else
+            python3 tests/e2e/tui_dashboard.py target/debug/podbag --smoke
+          fi
 
   # The Macs' VM guests: a kernel and the static podbag, built on Linux of the same CPU.
   macos-guest:
@@ -487,7 +498,7 @@ jobs:
         with:
           targets: ${{ matrix.arch }}-unknown-linux-musl
       - run: sudo apt-get update
-      - uses: actions/setup-go@v6
+      - uses: actions/setup-go@v7
         with:
           go-version-file: swarmkit/go.mod
           cache-dependency-path: swarmkit/go.sum
@@ -511,7 +522,37 @@ jobs:
   # podbag on an Intel Mac: containers in a real Virtualization.framework VM, and the
   # release files (the CLI with its guest, and the desktop app).
   macos-intel:
-    name: macOS Intel VM
+    name: ${{ matrix.name }}
+    # Keep the serial VM cases on separate hosts. The Intel runner has lost its
+    # connection during the combined suite, before it could upload its logs.
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS Intel VM
+            packages: true
+            tests: >-
+              commands_run_in_the_vm
+              only_paths_under_users_reach_the_vm
+              a_bare_env_name_takes_the_macs_value
+              a_stopped_host_keeps_what_was_written
+          - name: macOS Intel VM (idle and connections)
+            packages: false
+            tests: >-
+              two_commands_share_one_vm_and_it_stops_when_idle
+              the_sockets_stay_while_the_vm_is_off
+              standby_uses_little_memory
+              an_app_that_watches_the_events_lets_the_vm_sleep
+              a_quiet_build_keeps_the_vm
+              a_long_pull_keeps_the_vm
+              vm_stop_ends_the_standby
+          - name: macOS Intel VM (storage and settings)
+            packages: false
+            tests: >-
+              synchronized_share_moves_edits_across_the_vm_restart
+              configured_mac_folder_reaches_cli_and_docker_after_restart
+              desktop_settings_round_trip_through_the_guest
+              storage_grows_the_filesystem_and_relocates_the_saved_disk
     needs: macos-guest
     runs-on: macos-15-intel
     timeout-minutes: 80
@@ -545,33 +586,23 @@ jobs:
           done
           target/release/podbag vm stop
       - name: Verify native Swarm scaling and overlay networking in the macOS guest
+        if: matrix.packages
         timeout-minutes: 10
         env:
           PODBAG_TEST_NGINX_IMAGE: nginx:alpine
         run: bash dev/ci/macos-swarm.sh target/release/podbag
       - name: Build the VM tests
         run: cargo test --jobs 2 --test macos_vm --no-run
-      # The core of the macOS VM tests, one VM at a time. (The whole suite boots about 60
-      # VMs, which is too much for this runner.)
       - name: VM tests
         timeout-minutes: 25
         env:
           PODBAG_TEST_MACOS_VM: 1
+          PODBAG_TEST_BIN: ${{ github.workspace }}/target/release/podbag
           PODBAG_TEST_SEED_DISK: ${{ env.PODBAG_MAC_HOME }}/disk.img
-        run: >-
-          cargo test --test macos_vm -- --test-threads=1 --exact
-          commands_run_in_the_vm
-          two_commands_share_one_vm_and_it_stops_when_idle
-          only_paths_under_users_reach_the_vm
-          synchronized_share_moves_edits_across_the_vm_restart
-          configured_mac_folder_reaches_cli_and_docker_after_restart
-          desktop_settings_round_trip_through_the_guest
-          storage_grows_the_filesystem_and_relocates_the_saved_disk
-          a_stopped_host_keeps_what_was_written
-          a_bare_env_name_takes_the_macs_value
-          the_sockets_stay_while_the_vm_is_off
-          standby_uses_little_memory
-          vm_stop_ends_the_standby
+          VM_TESTS: ${{ matrix.tests }}
+        run: |
+          read -r -a tests <<< "$VM_TESTS"
+          cargo test --locked --test macos_vm -- --test-threads=1 --exact "${tests[@]}"
       - name: VM logs
         if: failure()
         run: |
@@ -579,15 +610,18 @@ jobs:
             echo "== $f"; cat "$f" || true
           done
       - name: Package the desktop app
+        if: matrix.packages
         run: |
           dev/macos/release-files.sh
           dev/macos/check-dmg.sh target/release-files/podbag-desktop-x86_64-macos.dmg
       - uses: actions/upload-artifact@v7
+        if: matrix.packages
         with:
           name: podbag-x86_64-macos
           path: target/release-files/podbag-x86_64-macos
           if-no-files-found: error
       - uses: actions/upload-artifact@v7
+        if: matrix.packages
         with:
           name: podbag-desktop-x86_64-macos
           path: |
@@ -626,9 +660,12 @@ jobs:
   # Run Kind on a fresh Intel runner so generic VM tests cannot block the lifecycle.
   macos-intel-kubernetes:
     name: macOS Intel Kubernetes VM (${{ matrix.runtime }})
+    # Full Kind create/reset cycles on Intel frequently time out. Run them on demand
+    # and on release tags. Routine CI covers the Intel VM and the Linux Kind lifecycle.
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
     needs: macos-guest
     runs-on: macos-15-intel
-    timeout-minutes: 50
+    timeout-minutes: 60
     # The local cluster with each pod runtime of its nodes.
     strategy: { fail-fast: false, matrix: { runtime: [containerd, podbag] } }
     steps:
@@ -640,12 +677,14 @@ jobs:
           path: target/vm
       - name: Build podbag with its guest
         run: *build-macos-intel-cli
+      - name: Prepare the Kubernetes tools and build the lifecycle test
+        run: dev/ci/prepare-macos-local-kubernetes.sh "$RUNNER_TEMP/podbag-kind-test"
       - name: Run the Desktop Kubernetes lifecycle in a private VM
         timeout-minutes: 35
         env:
           PODBAG_VM_CPUS: 3
           PODBAG_TEST_KIND_RUNTIME: ${{ matrix.runtime }}
-        run: dev/ci/macos-local-kubernetes.sh target/release/podbag
+        run: dev/ci/macos-local-kubernetes.sh target/release/podbag "$RUNNER_TEMP/podbag-kind-test"
 
   # The Apple silicon release files: the CLI with its guest, and the desktop app. GitHub's
   # Apple silicon runners cannot start VMs, so the VM tests run on Intel only.

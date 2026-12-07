@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -275,7 +275,12 @@ fn serve_cli(stream: UnixStream, shares: &[std::path::PathBuf]) -> std::io::Resu
                 out.send(Frame::Stdout(format!("{}\n", stats()).into_bytes()))?;
                 0
             }
-            _ => run_command(&req, reader, &out)?,
+            _ => {
+                COMMANDS.fetch_add(1, Ordering::SeqCst);
+                let code = run_command(&req, reader, &out);
+                COMMANDS.fetch_sub(1, Ordering::SeqCst);
+                code?
+            }
         }
     };
     out.send(Frame::Exit(code))?;
@@ -464,27 +469,18 @@ fn sync_clock(time: (u64, u32)) {
     }
 }
 
-/// Whether the VM has work: a running container, or one waiting to be started again by
-/// its restart policy. When it cannot tell, it has.
-fn busy() -> bool {
-    let running = crate::containers::ContainerHandle::list(false).map_or(true, |l| !l.is_empty());
-    running
-        || restart_pending()
-        || crate::paths::dirs().is_ok_and(|dirs| crate::swarm::peer::enrolled(&dirs))
-}
+/// The Mac's commands that run now (`podbag <argv…>`).
+static COMMANDS: AtomicUsize = AtomicUsize::new(0);
 
-/// A restarter (`podbag __restart`) lives while a container waits to start again.
-fn restart_pending() -> bool {
-    let Ok(procs) = std::fs::read_dir("/proc") else {
-        return false;
-    };
-    procs.flatten().any(|p| {
-        p.file_name()
-            .to_str()
-            .is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()))
-            && std::fs::read(p.path().join("cmdline"))
-                .is_ok_and(|c| c.split(|&b| b == 0).nth(1) == Some(b"__restart".as_slice()))
-    })
+/// Whether the VM has work: a running container, one waiting to be started again by its
+/// restart policy, a command from the Mac, or a Docker API request being answered. An
+/// event stream is not work: a client that only watches lets the VM sleep. When it
+/// cannot tell, it has.
+fn busy() -> bool {
+    if COMMANDS.load(Ordering::SeqCst) > 0 || crate::api::working() > 0 {
+        return true;
+    }
+    crate::paths::dirs().map_or(true, |dirs| crate::idle::workloads_busy(&dirs))
 }
 
 /// The thrashing guard: the VM has no swap, so when memory is gone the kernel may evict and

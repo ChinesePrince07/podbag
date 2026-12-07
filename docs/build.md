@@ -34,12 +34,14 @@ cargo build --release
 sudo install -m 0755 target/release/podbag /usr/local/bin/podbag
 ```
 
-- The program uses the system's C library (glibc).
+- The program uses the system's glibc. Release files use the `-linux-glibc` suffix
+  and are built on Debian 12.
 - `cargo install podbag` gives the same program from crates.io.
 
 ### Static build
 
-- The release files are built this way.
+- Release files use the `-linux-musl` suffix. The existing `-linux` filenames
+  also provide this static build.
 
 ```sh
 sudo apt-get install musl-tools                  # Debian and Ubuntu
@@ -118,6 +120,8 @@ adb shell /data/local/tmp/podbag --version
    ```
 
    - The first build compiles a Linux kernel. It takes a while.
+   - The guest contains the SwarmKit node, a Go program. `dev/vm.sh up` installs the Go
+     version that `swarmkit/go.mod` names.
    - `target/vm/arch` names the guest's CPU.
    - For an Intel Mac on Apple silicon, run `dev/macos/build-guest.sh` on x86_64 Linux.
      Or download the `podbag-vm-guest-x86_64` artifact from a
@@ -158,13 +162,13 @@ adb shell /data/local/tmp/podbag --version
 
 1. **Get the static Linux program** for the same CPU:
    - build it on Linux (see [Static build](#static-build)), or
-   - download `podbag-x86_64-linux` or `podbag-aarch64-linux` from a
+   - download `podbag-x86_64-linux-musl` or `podbag-aarch64-linux-musl` from a
      [release](https://github.com/SteelCrab/podbag/releases).
 
 2. **Build podbag.exe** with it:
 
    ```powershell
-   $env:PODBAG_LINUX_BIN = "C:\path\to\podbag-x86_64-linux"
+   $env:PODBAG_LINUX_BIN = "C:\path\to\podbag-x86_64-linux-musl"
    cargo build --release --features embed-linux
    ```
 

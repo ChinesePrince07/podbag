@@ -3,6 +3,8 @@
 //! guest (`dev/vm.sh run dev/macos/build-guest.sh`) and runs only with
 //! PODBAG_TEST_MACOS_VM=1 (it boots a VM). Each test has a home of its own, so its own VM.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -202,6 +204,19 @@ impl Mac {
         String::from_utf8_lossy(&out.stdout).trim_end().to_string()
     }
 
+    fn input(&self, args: &[&str], data: &[u8]) -> Output {
+        use std::io::Write;
+        let mut child = self
+            .cmd(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(data).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
     fn sock(&self) -> PathBuf {
         self.home.path().join("run/vm.sock")
     }
@@ -217,6 +232,14 @@ impl Mac {
             assert!(Instant::now() < deadline, "the VM never stopped");
             std::thread::sleep(Duration::from_millis(200));
         }
+    }
+
+    /// How many times the host has stopped the VM for being idle.
+    fn idle_stops(&self) -> usize {
+        std::fs::read_to_string(self.home.path().join("run/host.log"))
+            .unwrap_or_default()
+            .matches("stopping (idle)")
+            .count()
     }
 
     /// The process that holds this home's lock (the VM host, or its standby).
@@ -248,22 +271,10 @@ impl Drop for Mac {
 #[test]
 fn desktop_settings_round_trip_through_the_guest() {
     use serde_json::{Value, json};
-    use std::io::Write;
     if !enabled() {
         return;
     }
     let mac = Mac::bare(0);
-    let input = |args: &[&str], data: &[u8]| {
-        let mut child = mac
-            .cmd(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(data).unwrap();
-        child.wait_with_output().unwrap()
-    };
     let network = ["system", "network-settings"];
     let initial: Value = serde_json::from_str(&mac.ok(&network)).unwrap();
     let mut prefs = initial["preferences"].clone();
@@ -289,21 +300,21 @@ fn desktop_settings_round_trip_through_the_guest() {
         original["text"].as_str().unwrap_or_default()
     );
     assert!(
-        input(&["system", "config", "check"], text.as_bytes())
+        mac.input(&["system", "config", "check"], text.as_bytes())
             .status
             .success()
     );
     let edit = json!({"original": original["text"], "text": text}).to_string();
     let apply = ["system", "config", "apply"];
-    let written = input(&apply, edit.as_bytes());
+    let written = mac.input(&apply, edit.as_bytes());
     assert!(
         written.status.success(),
         "{}",
         String::from_utf8_lossy(&written.stderr)
     );
-    assert!(!input(&apply, edit.as_bytes()).status.success());
+    assert!(!mac.input(&apply, edit.as_bytes()).status.success());
     assert!(
-        !input(&["system", "config", "check"], b"broken line")
+        !mac.input(&["system", "config", "check"], b"broken line")
             .status
             .success()
     );
@@ -312,7 +323,7 @@ fn desktop_settings_round_trip_through_the_guest() {
 
     let manual =
         json!({"mode":"manual","url":"http://proxy.example.com:3128","bypass":"localhost"});
-    let written = input(
+    let written = mac.input(
         &["system", "registry-proxy", "--set"],
         manual.to_string().as_bytes(),
     );
@@ -1597,6 +1608,208 @@ fn standby_uses_little_memory() {
     let kib: u64 = String::from_utf8_lossy(&rss.stdout).trim().parse().unwrap();
     eprintln!("standby RSS: {kib} KiB");
     assert!(kib < 20 * 1024, "standby RSS {kib} KiB");
+}
+
+/// The response head of a request on `stream`.
+fn response_head(stream: &mut std::os::unix::net::UnixStream) -> String {
+    use std::io::Read;
+    let mut head = Vec::new();
+    let mut byte = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        assert_eq!(stream.read(&mut byte).unwrap(), 1, "the head ended early");
+        head.push(byte[0]);
+    }
+    String::from_utf8_lossy(&head).into_owned()
+}
+
+#[test]
+fn an_app_that_watches_the_events_lets_the_vm_sleep() {
+    use std::io::{ErrorKind, Read, Write};
+    use std::os::unix::net::UnixStream;
+    if !enabled() {
+        return;
+    }
+    let mac = Mac::bare(2);
+    mac.ok(&["ps"]);
+    // An app (Docker Desktop, an editor) that holds the events stream open.
+    let mut events = UnixStream::connect(mac.docker_sock()).unwrap();
+    events
+        .write_all(b"GET /v1.47/events HTTP/1.1\r\nHost: docker\r\n\r\n")
+        .unwrap();
+    let head = response_head(&mut events);
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    // Idle for 2 seconds with the stream open: the VM still sleeps.
+    mac.wait_until_stopped();
+    let log = std::fs::read_to_string(mac.home.path().join("run/host.log")).unwrap();
+    assert!(log.contains("1 docker client(s) stay connected"), "{log}");
+    // The stream stays open, and waits without waking the VM.
+    events
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut buf = [0u8; 4096];
+    match events.read(&mut buf) {
+        Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+        other => panic!("the stream ended or spoke while the VM slept: {other:?}"),
+    }
+    assert_eq!(mac.ok(&["vm", "status"]), "stopped");
+    // The next command wakes the VM; the stream then ends, for the app to watch it anew.
+    events
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    mac.ok(&["ps"]);
+    let mut rest = Vec::new();
+    events.read_to_end(&mut rest).unwrap();
+    // A request sent on a parked keep-alive connection is answered by the next VM.
+    let mut keep = UnixStream::connect(mac.docker_sock()).unwrap();
+    keep.set_read_timeout(Some(Duration::from_secs(180)))
+        .unwrap();
+    keep.write_all(b"GET /_ping HTTP/1.1\r\nHost: docker\r\n\r\n")
+        .unwrap();
+    assert!(response_head(&mut keep).starts_with("HTTP/1.1 200"));
+    let mut ok = [0u8; 2];
+    keep.read_exact(&mut ok).unwrap();
+    mac.wait_until_stopped();
+    keep.write_all(b"GET /_ping HTTP/1.1\r\nHost: docker\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut answer = String::new();
+    keep.read_to_string(&mut answer).unwrap();
+    assert!(
+        answer.starts_with("HTTP/1.1 200") && answer.ends_with("OK"),
+        "{answer}"
+    );
+    assert_eq!(mac.ok(&["vm", "status"]), "running");
+}
+
+#[test]
+fn a_quiet_build_keeps_the_vm() {
+    if !enabled() {
+        return;
+    }
+    let mac = Mac::new(2);
+    let context = tempfile::tempdir_in(std::env::var("HOME").unwrap()).unwrap();
+    // A step that says nothing for well past the idle time.
+    std::fs::write(
+        context.path().join("Dockerfile"),
+        "FROM alpine:3.22\nRUN sleep 8\n",
+    )
+    .unwrap();
+    // A command from the Mac.
+    let built = mac
+        .cmd(&["build", "-q", "-t", "quiet:cli", "."])
+        .current_dir(context.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    assert_eq!(mac.idle_stops(), 0);
+    mac.wait_until_stopped();
+    // A Docker API request.
+    let tar = Command::new("tar")
+        .args(["-c", "-C"])
+        .arg(context.path())
+        .arg("Dockerfile")
+        .output()
+        .unwrap();
+    let mut curl = Command::new("curl")
+        .args(["-s", "-f", "-m", "300", "--unix-socket"])
+        .arg(mac.docker_sock())
+        .args([
+            "-X",
+            "POST",
+            "-H",
+            "Content-Type: application/x-tar",
+            "--data-binary",
+            "@-",
+            "http://localhost/build?t=quiet:api",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        curl.stdin.take().unwrap().write_all(&tar.stdout).unwrap();
+    }
+    let answer = curl.wait_with_output().unwrap();
+    let text = String::from_utf8_lossy(&answer.stdout);
+    assert!(
+        answer.status.success() && !text.contains("errorDetail"),
+        "{text}"
+    );
+    assert_eq!(mac.idle_stops(), 1, "only the stop between the two builds");
+    assert!(mac.ok(&["images"]).contains("quiet"));
+}
+
+#[test]
+fn a_long_pull_keeps_the_vm() {
+    if !enabled() {
+        return;
+    }
+    use common::registry::{FakeRegistry, TarEntry, TestImage, layer};
+    use std::net::Ipv4Addr;
+
+    let mac = Mac::bare(2);
+    mac.ok(&["vm", "start"]);
+    let status: serde_json::Value =
+        serde_json::from_str(&mac.ok(&["vm", "status", "--json"])).unwrap();
+    let (subnet, _) = status["network"].as_str().unwrap().split_once('/').unwrap();
+    // macOS assigns the first host address of the VM subnet to the Mac.
+    let gateway = Ipv4Addr::from(u32::from(subnet.parse::<Ipv4Addr>().unwrap()) + 1);
+    let (registry, address) = FakeRegistry::for_vm(gateway);
+    let delay = Duration::from_secs(6);
+    for tag in ["cli", "api"] {
+        let image = TestImage {
+            layers: vec![layer(&[TarEntry::file("source", tag.as_bytes())])],
+            config: serde_json::json!({}),
+        };
+        registry.push("idle", tag, &image);
+        registry.delay_blob(&FakeRegistry::layer_digests(&image)[0], delay);
+    }
+    let proxy = serde_json::json!({
+        "mode": "manual", "url": format!("http://{address}"), "bypass": ""
+    });
+    let saved = mac.input(
+        &["system", "registry-proxy", "--set"],
+        proxy.to_string().as_bytes(),
+    );
+    assert!(
+        saved.status.success(),
+        "{}",
+        String::from_utf8_lossy(&saved.stderr)
+    );
+
+    // The fixture runs on the Mac. Only the pull itself keeps the VM awake.
+    let stops = mac.idle_stops();
+    let cli_image = format!("{}/idle:cli", registry.host);
+    let start = Instant::now();
+    mac.ok(&["pull", &cli_image]);
+    assert!(
+        start.elapsed() >= delay,
+        "CLI pull missed the delayed layer"
+    );
+    assert_eq!(mac.idle_stops(), stops);
+    let start = Instant::now();
+    let pulled = Command::new("curl")
+        .args(["-s", "-f", "-m", "60", "-X", "POST", "--unix-socket"])
+        .arg(mac.docker_sock())
+        .arg(format!(
+            "http://localhost/images/create?fromImage={}/idle&tag=api",
+            registry.host
+        ))
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&pulled.stdout);
+    assert!(
+        pulled.status.success() && text.contains("Downloaded newer image"),
+        "{text}"
+    );
+    assert_eq!(mac.idle_stops(), stops);
+    assert!(
+        start.elapsed() >= delay,
+        "API pull missed the delayed layer"
+    );
+    drop(registry);
+    mac.wait_until_stopped();
 }
 
 #[test]
