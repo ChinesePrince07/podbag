@@ -175,9 +175,9 @@ podbag upgrade                               # update the CLI and installed Desk
 
 ## Coding task sandboxes
 
-`podbag sandbox` runs commands in a normal Podbag container with its own copy of a
-workspace. Create one sandbox per task. Give each sandbox a different name to run
-tasks concurrently.
+`podbag sandbox` runs commands in a normal Podbag container with a private
+writable workspace. Create one sandbox per task. Give each sandbox a different
+name to run tasks concurrently.
 
 ```sh
 podbag sandbox create --name agent-tests --image node:22 --workspace .
@@ -210,6 +210,97 @@ podbag sandbox rm agent-tests
   source directory must be shared with the VM so the CLI can read it for the copy.
   Each sandbox shares the Linux kernel with the engine and its other containers.
   Use a dedicated VM for code that requires a stronger isolation boundary.
+
+
+### Sandboxes from Git commits
+
+Use `--repo` to start from a committed tree in a local Git repository. The default
+revision is `HEAD`. Pass `--ref` for another revision.
+
+```sh
+podbag sandbox branches --repo .
+podbag sandbox create --name agent-git --image node:22 --repo . --ref main
+podbag sandbox list
+podbag sandbox exec agent-git -- npm test
+podbag sandbox stop agent-git
+podbag sandbox patch agent-git > agent-git.patch
+podbag sandbox rm agent-git
+git apply --check agent-git.patch
+```
+
+- Podbag caches the selected tree and base image together. Identical files with
+  the same Git mode share storage across snapshots. Each sandbox keeps its own
+  changes.
+- The snapshot contains the tracked files, executable bits, and symbolic links.
+  It contains the committed bytes of Git LFS pointers and other filtered files.
+  Submodules and non-UTF-8 repository paths or file names require a directory
+  sandbox prepared with `--workspace`.
+- `sandbox patch` writes additions, modifications, and deletions as a Git patch.
+  It includes the base commit ID when there are changes. Use the same base
+  commit when checking and applying the patch. Keep the source repository and its
+  base commit available for export.
+- The Git repository must be accessible to the engine. The engine needs Git
+  on `PATH`; the Podbag VM supplies it on macOS.
+
+Open **Git sandboxes** in Podbag Desktop. On your first visit, a three-step guide covers shared files, branch workspaces, and MCP. Select **Skip** to go straight to the workspace list. Open **Quick guide** to revisit it.
+
+In a newly initialized repository, select **Create first commit and sandbox**. Desktop creates an empty first commit on the current branch and starts its workspace. Working files and staged changes stay in the repository.
+
+Enter a workspace name when creating a sandbox, or use the suggested name. Select a workspace and choose **Rename** to change its name while running or stopped. Existing MCP connections keep using its sandbox ID.
+
+Select a workspace to open its shell or save a patch.
+Search by workspace name, repository path, or branch. To create one, choose **New sandbox**,
+select a repository with **Browse**, and choose a branch or enter a Git ref. Press **W** in `podbag tui`
+on the local engine to create a sandbox from the current repository. Select a branch
+to create the sandbox with a suggested name. Use **Options** to set a name or runtime
+image. In either interface, open a shell to work in `/workspace` and save a Git patch
+to recover the changes. `podbag sandbox branches --json` lists the current and local
+branches. `podbag sandbox list --json` lists the sandboxes and their pinned revisions.
+
+[Workspace architecture](images/git-sandboxes/architecture.png) · [10-branch benchmark](images/git-sandboxes/benchmark.png)
+
+### Connect a sandbox over MCP
+
+In Desktop, open **Git sandboxes**, select a workspace, and choose **Copy MCP settings**.
+Paste the server entry into your MCP client's `mcpServers` configuration and reload the client.
+If your agent can edit its settings file, paste the entry in chat and ask it to register this MCP server. Reload the settings, then ask the agent to run `sandbox_list` to check the connection.
+For clients with separate fields, enter the copied `command` and `args` as a stdio server.
+The settings pin the selected workspace by its full ID.
+
+To manage branches and create workspaces, choose **New sandbox**, browse to a Git repository,
+then choose **Copy repository MCP settings**. This connection covers workspaces in that repository.
+
+In the TUI, **MCP server command** shows the stdio command.
+Use `podbag sandbox mcp --check --repo PATH` or `--check --sandbox ID` to validate the target on the engine before starting a client.
+
+For branch creation, register a repository instead. Run the command for your
+client from the Git repository on macOS or Linux:
+
+```sh
+codex mcp add podbag -- podbag sandbox mcp --repo "$PWD"
+```
+
+```sh
+claude mcp add --transport stdio podbag -- podbag sandbox mcp --repo "$PWD"
+```
+
+On Windows, pass the full Windows repository path. The command uses the local
+Podbag engine through stdio. New workspaces use the configured runtime image
+(`--image`, default `python:3.13-alpine`) and the CLI's network-off default.
+
+| Connection | Available tools |
+| --- | --- |
+| `--sandbox NAME_OR_ID` | `sandbox_list`, `sandbox_exec`, `sandbox_patch`, `sandbox_start`, `sandbox_stop`, `sandbox_remove` |
+| `--repo PATH` | All six tools for that repository, plus `sandbox_branches` and `sandbox_create` |
+
+For example, ask the agent to create a workspace from `feature/search`, run the
+project tests there, and return its Git patch. In a repository connection, pass
+the workspace name or ID as `sandbox` on each workspace operation. Pass commands
+as an `argv` array, such as `["python", "-m", "unittest"]`. Execution returns the
+exit code and up to 64 KiB each of stdout and stderr, with truncation flags.
+Patch export requires a Git workspace. For a patch larger than 64 KiB or with
+non-UTF-8 text, use `podbag sandbox patch NAME > changes.patch`. Stop a workspace
+before removing it.
 
 ## How containers run
 

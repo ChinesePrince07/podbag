@@ -86,6 +86,377 @@ fn terraform_runs_the_selected_project_from_the_sidebar() {
 }
 
 #[test]
+fn sandbox_guide_can_be_skipped_reopened_and_completed() {
+    let mut h = window();
+    let nav = shell::nav_id(Page::Sandboxes);
+    let open = Id::of("sandbox-guide-open");
+    let next = Id::of("sandbox-guide-next");
+    let skip = Id::of("sandbox-guide-skip");
+    h.click_id(nav);
+    assert!(h.shows("Store shared files once"));
+    let playback = Id::of("sandbox-guide-playback");
+    let glyph_visible = |h: &H, icon: Icon| {
+        let rect = h.hitbox(playback).unwrap();
+        h.scene().layers.iter().flat_map(|l| &l.icons).any(|i| {
+            i.icon == icon.id() && rect.contains(podbag_ui::Point::new(i.rect.x, i.rect.y))
+        })
+    };
+    assert!(glyph_visible(&h, Icon::Pause));
+    h.click_id(playback);
+    assert!(glyph_visible(&h, Icon::Start));
+    h.click_id(playback);
+    assert!(glyph_visible(&h, Icon::Pause));
+    assert!(!app(&h).api.settings().sandbox_guide_seen);
+    h.click_id(skip);
+    assert!(app(&h).api.settings().sandbox_guide_seen);
+    assert!(h.hitbox(Id::of("sandbox-new")).is_some());
+    h.click_id(shell::nav_id(Page::Containers));
+    h.click_id(nav);
+    assert!(h.hitbox(skip).is_none());
+    h.resize(560., 520.);
+    h.click_id(open);
+    assert!(h.shows("Store shared files once"));
+    h.click_id(next);
+    assert!(h.shows("Create a branch workspace"));
+    h.click_id(Id::of("sandbox-guide-back"));
+    assert!(h.shows("Store shared files once"));
+    h.click_id(next);
+    h.click_id(next);
+    assert!(h.shows("Connect your agent with MCP"));
+    assert!(h.hitbox(skip).is_some());
+    h.click_id(next);
+    assert!(h.hitbox(Id::of("sandbox-repo")).is_some());
+    assert!(
+        app(&h)
+            .api
+            .sandbox_list(app(&h).session)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn sandbox_guide_finishes_offline_and_stays_closed_in_a_new_window() {
+    let mut h = window_with(MockOptions {
+        scenario: Scenario::Offline,
+        ..MockOptions::default()
+    });
+    h.view_mut().app.go(Page::Sandboxes);
+    h.repaint();
+    for _ in 0..3 {
+        h.click_id(Id::of("sandbox-guide-next"));
+    }
+    assert!(app(&h).api.settings().sandbox_guide_seen);
+    assert!(h.hitbox(Id::of("sandbox-new")).is_none());
+    let backend = app(&h).api.clone();
+    let mut reopened = Desktop::new(backend, std::sync::mpsc::channel().1, Options::inline());
+    reopened.go(Page::Sandboxes);
+    let mut h = Harness::new(UiView::new(reopened), 730., 600.);
+    assert!(h.hitbox(Id::of("sandbox-guide-next")).is_none());
+    h.click_id(Id::of("sandbox-guide-open"));
+    assert!(h.shows("Store shared files once"));
+}
+
+#[test]
+fn sandbox_creation_keeps_the_form_visible_and_prevents_duplicate_submissions() {
+    use std::time::{Duration, Instant};
+    let opts = MockOptions {
+        instant: true,
+        all_features: true,
+        ..MockOptions::default()
+    };
+    let gate = opts.sandbox_create_gate.clone();
+    let (backend, events) = Backend::mock(opts, || {});
+    podbag_desktop::icons::install();
+    let mut d = Desktop::new(
+        backend,
+        events,
+        Options {
+            inline: false,
+            ..Options::inline()
+        },
+    );
+    d.go(Page::Sandboxes);
+    let mut h = Harness::new(UiView::new(d), 780., 700.);
+    let until = |h: &mut H, id: Id| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while h.hitbox(id).is_none() {
+            assert!(Instant::now() < deadline, "missing control {id:?}");
+            std::thread::sleep(Duration::from_millis(5));
+            wake(h);
+        }
+    };
+    let new = Id::of("sandbox-new");
+    h.click_id(Id::of("sandbox-guide-skip"));
+    until(&mut h, new);
+    h.click_id(new);
+    h.click_id(Id::of("sandbox-repo"));
+    type_text(&mut h, &std::env::temp_dir().to_string_lossy());
+    h.click_id(Id::of("sandbox-branches"));
+    let main = Id::of(("sandbox-branch", "main"));
+    until(&mut h, main);
+    h.click_id(main);
+    gate.close();
+    h.click_id(Id::of("sandbox-create"));
+    assert!(h.shows("Creating sandbox"));
+    assert!(h.shows("git-main"));
+    assert!(h.hitbox(Id::of("sandbox-create")).is_none());
+    assert!(h.shows("Workspace name"));
+    assert!(h.hitbox(Id::of("sandbox-new")).is_none());
+    gate.open();
+    until(
+        &mut h,
+        Id::of(("sandbox-row", "sandbox-git-main")).with("copy-mcp"),
+    );
+    assert!(!h.shows("Creating sandbox"));
+}
+
+#[test]
+fn git_sandboxes_keep_branches_and_actions_independent() {
+    let mut h = window();
+    h.resize(1280., 1000.);
+    let nav = shell::nav_id(Page::Sandboxes);
+    let nav_rect = h.hitbox(nav).expect("Git sandbox sidebar item");
+    assert!(h.scene().layers.iter().flat_map(|l| &l.icons).any(|i| {
+        i.icon == Icon::GitSandbox.id()
+            && nav_rect.contains(podbag_ui::Point::new(i.rect.x, i.rect.y))
+    }));
+    h.click_id(nav);
+    wake(&mut h);
+    h.click_id(Id::of("sandbox-guide-skip"));
+    let enter = |h: &mut H, id: Id, text: &str| {
+        h.click_id(id);
+        let command = if cfg!(target_os = "macos") {
+            ModifiersState::SUPER
+        } else {
+            ModifiersState::CONTROL
+        };
+        h.press_key(KeyPress::char("a").with_mods(command));
+        if text.is_empty() {
+            key(h, NamedKey::Backspace);
+        } else {
+            type_text(h, text);
+        }
+    };
+    let repo = std::env::temp_dir();
+    assert!(h.hitbox(Id::of("sandbox-repo")).is_none());
+    h.click_id(Id::of("sandbox-new"));
+    enter(&mut h, Id::of("sandbox-repo"), &repo.to_string_lossy());
+    h.click_id(Id::of("sandbox-new"));
+    assert!(h.hitbox(Id::of("sandbox-repo")).is_none());
+    for branch in ["feature/search", "feature/cache"] {
+        h.click_id(Id::of("sandbox-new"));
+        h.click_id(Id::of("sandbox-branches"));
+        wake(&mut h);
+        if branch == "feature/search" {
+            let current = h
+                .hitbox(Id::of(("sandbox-branch", "main")))
+                .expect("current branch");
+            for glyph in [Icon::GitSandbox, Icon::Check] {
+                assert!(
+                    h.scene()
+                        .layers
+                        .iter()
+                        .flat_map(|l| &l.icons)
+                        .any(|i| i.icon == glyph.id()
+                            && current.contains(podbag_ui::Point::new(i.rect.x, i.rect.y)))
+                );
+            }
+        }
+        enter(
+            &mut h,
+            podbag_desktop::views::sandboxes::BRANCH_SEARCH,
+            branch,
+        );
+        h.click_id(Id::of(("sandbox-branch", branch)));
+        assert!(h.shows("Paste into your agent app’s MCP server settings or ask your agent to register it. Then reload the settings."));
+        h.click_id(Id::of("sandbox-copy-repo-mcp"));
+        let config: serde_json::Value =
+            serde_json::from_str(&h.clipboard().read().unwrap()).unwrap();
+        let (_, server) = config["mcpServers"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .next()
+            .unwrap();
+        assert_eq!(
+            server["args"],
+            serde_json::json!(["sandbox", "mcp", "--repo", repo])
+        );
+        h.click_id(Id::of("sandbox-create"));
+        wake(&mut h);
+        assert!(!h.shows("Creating sandbox"));
+        assert!(h.shows(branch), "{branch} in the list");
+    }
+    let alpha = Id::of(("sandbox-row", "sandbox-git-feature-search"));
+    let beta = Id::of(("sandbox-row", "sandbox-git-feature-cache"));
+    assert!(h.hitbox(alpha.with("shell")).is_none());
+    assert!(h.hitbox(beta.with("shell")).is_some());
+    assert!(h.hitbox(Id::of("sandbox-repo")).is_none());
+    h.press_key(KeyPress::shortcut('f'));
+    assert_eq!(h.focused(), Some(Id::of("sandbox-filter")));
+    type_text(&mut h, "feature/search");
+    assert!(h.hitbox(alpha.with("shell")).is_some());
+    assert!(h.hitbox(beta).is_none());
+    enter(&mut h, Id::of("sandbox-filter"), "no-matching-branch");
+    assert!(h.hitbox(alpha.with("shell")).is_none());
+    assert!(h.hitbox(beta.with("shell")).is_none());
+    enter(&mut h, Id::of("sandbox-filter"), "");
+    h.click_id(beta);
+
+    h.click_id(beta.with("action.stop"));
+    wake(&mut h);
+    h.click_id(alpha);
+    assert!(h.hitbox(alpha.with("shell")).is_some());
+    for (row, name) in [(beta, "git-feature-cache"), (alpha, "git-feature-search")] {
+        h.click_id(row);
+        assert!(h.shows("Paste into your agent app’s MCP server settings or ask your agent to register it. Then reload the settings."));
+        h.click_id(row.with("copy-mcp"));
+        let config: serde_json::Value =
+            serde_json::from_str(&h.clipboard().read().unwrap()).unwrap();
+        let server = &config["mcpServers"][format!("podbag-{name}")];
+        assert_eq!(server["type"], "stdio");
+        assert!(server["command"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(
+            server["args"],
+            serde_json::json!(["sandbox", "mcp", "--sandbox", format!("sandbox-{name}")])
+        );
+    }
+    let check_workspace = |h: &H, selected: &str| {
+        let left = h.hitbox(alpha).expect("visible workspace list").x;
+        let texts: Vec<_> = h
+            .scene()
+            .layers
+            .iter()
+            .flat_map(|l| &l.texts)
+            .filter(|draw| draw.x >= left)
+            .collect();
+        for state in ["Running", "Stopped"] {
+            assert_eq!(
+                texts
+                    .iter()
+                    .filter(|draw| draw.layout.text() == state)
+                    .count(),
+                1,
+                "one status label per workspace"
+            );
+        }
+        let refs: Vec<_> = texts
+            .iter()
+            .filter(|draw| draw.layout.text() == selected)
+            .collect();
+        assert_eq!(refs.len(), 2, "selected reference in the list and details");
+        for draw in refs {
+            assert!(
+                h.scene().layers.iter().flat_map(|l| &l.icons).any(|icon| {
+                    icon.icon == Icon::GitSandbox.id()
+                        && (0.0..10.0).contains(&(draw.x - icon.rect.right()))
+                        && (icon.rect.y - draw.y).abs() < 10.
+                }),
+                "branch icon next to {selected}"
+            );
+        }
+    };
+    check_workspace(&h, "feature/search");
+    h.resize(780., 1000.);
+    h.click_id(beta);
+    check_workspace(&h, "feature/cache");
+    assert!(h.hitbox(beta.with("action.start")).is_some());
+    assert!(h.hitbox(beta.with("shell")).is_none());
+    assert!(h.hitbox(beta.with("patch")).is_some());
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let patch = repo.join(format!(
+        "podbag-sandbox-test-{}-{now}.patch",
+        std::process::id()
+    ));
+    h.click_id(beta.with("patch"));
+    enter(&mut h, dialogs::INPUT, &patch.to_string_lossy());
+    h.click_id(dialogs::YES);
+    wake(&mut h);
+    let saved = std::fs::read_to_string(&patch).expect("saved Git patch");
+    std::fs::remove_file(&patch).unwrap();
+    assert!(saved.starts_with("base-commit: 00000002"));
+
+    h.click_id(beta.with("rename"));
+    enter(&mut h, dialogs::INPUT, "git-feature-search");
+    h.click_id(dialogs::YES);
+    wake(&mut h);
+    assert!(h.shows("A sandbox with that name already exists."));
+    enter(&mut h, dialogs::INPUT, "renamed-cache");
+    h.click_id(dialogs::YES);
+    wake(&mut h);
+    assert!(h.shows("renamed-cache"));
+    assert!(h.hitbox(beta.with("action.start")).is_some());
+    h.click_id(beta.with("copy-mcp"));
+    assert!(
+        h.clipboard()
+            .read()
+            .unwrap()
+            .contains("sandbox-git-feature-cache")
+    );
+    h.click_id(beta.with("remove"));
+    assert!(h.shows("Remove renamed-cache and its private changes?"));
+    h.click_id(dialogs::YES);
+    wake(&mut h);
+    assert!(h.shows("feature/search"));
+    assert!(h.hitbox(beta.with("action.start")).is_none());
+    h.click_id(Id::of("sandbox-new"));
+    h.click_id(Id::of("sandbox-options"));
+    enter(&mut h, Id::of("sandbox-name"), "git-feature-search");
+    h.click_id(Id::of("sandbox-create"));
+    wake(&mut h);
+    assert!(h.shows("A sandbox with that name already exists."));
+    assert!(!h.shows("Creating sandbox"));
+    assert!(h.hitbox(Id::of("sandbox-create")).is_some());
+}
+
+#[test]
+fn scrolling_ten_workspaces_keeps_the_selected_actions_in_view() {
+    use podbag_desktop_core::sandbox::{DEFAULT_IMAGE, GitCreate};
+    use podbag_ui::{Point, ScrollDelta};
+
+    let mut h = window();
+    for index in 0..10 {
+        let app = app(&h);
+        app.api
+            .sandbox_create(
+                app.session,
+                &GitCreate {
+                    name: format!("agent-{index}"),
+                    repo: std::env::temp_dir(),
+                    reference: format!("feature/task-{index}"),
+                    image: DEFAULT_IMAGE.into(),
+                },
+            )
+            .unwrap();
+    }
+    h.view_mut().app.go(Page::Sandboxes);
+    h.resize(1200., 610.);
+    wake(&mut h);
+    h.repaint();
+    h.click_id(Id::of("sandbox-guide-skip"));
+    let first = Id::of(("sandbox-row", "sandbox-agent-0"));
+    let last = Id::of(("sandbox-row", "sandbox-agent-9"));
+    let shell = h
+        .hitbox(first.with("shell"))
+        .expect("first workspace actions");
+    let r = h.hitbox(first).expect("first workspace row");
+    h.input(Synthetic::Scroll(
+        Point::new(r.x + 14., r.y + 12.),
+        ScrollDelta::Lines(0., -20.),
+    ));
+    h.repaint();
+    assert_eq!(h.hitbox(first.with("shell")), Some(shell));
+    h.click_id(last);
+    assert!(h.hitbox(last.with("shell")).is_some());
+    assert!(h.hitbox(first.with("shell")).is_none());
+}
+
+#[test]
 fn every_view_is_reached_from_the_sidebar_and_history_goes_back() {
     let h = start_window(MockOptions::default());
     assert_eq!(app(&h).page, Page::Migrate, "Migrate is the start page");
@@ -98,6 +469,7 @@ fn every_view_is_reached_from_the_sidebar_and_history_goes_back() {
         Page::Images,
         Page::Volumes,
         Page::Networks,
+        Page::Sandboxes,
         Page::Terraform,
         Page::Models,
         Page::Training,

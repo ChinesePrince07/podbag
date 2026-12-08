@@ -11,9 +11,9 @@ use std::path::{Path, PathBuf};
 use podbag_desktop::{Desktop, Options, icons};
 use podbag_desktop_core::Backend;
 use podbag_desktop_core::mock::{Options as MockOptions, Scenario};
-use podbag_ui::load_fonts;
 use podbag_ui::testing::Harness;
 use podbag_ui::ui::UiView;
+use podbag_ui::{Synthetic, load_fonts};
 
 /// A picture: its name and the preview commands that lead to it.
 struct Shot {
@@ -67,6 +67,13 @@ const VIEW_SHOTS: &[(&str, &[&str], f32)] = &[
         1200.,
     ),
     ("terraform", &["nav terraform"], 1200.),
+    ("git-sandbox-guide", &["nav sandboxes"], 1200.),
+    ("git-sandbox-guide-workspace", &["nav sandboxes"], 1200.),
+    ("git-sandbox-guide-mcp", &["nav sandboxes"], 1200.),
+    ("git-sandbox-creating", &["nav sandboxes"], 1200.),
+    ("git-sandbox-mcp", &["nav sandboxes"], 1200.),
+    ("git-sandboxes", &["nav sandboxes"], 1200.),
+    ("git-sandbox-branches", &["nav sandboxes"], 1200.),
     ("models", &["nav models"], 1200.),
     (
         "models-report",
@@ -481,6 +488,18 @@ fn main() {
     }
 }
 
+fn wait_for_control(h: &mut Harness<UiView<Desktop>>, id: podbag_ui::Id) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while h.hitbox(id).is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "missing control {id:?}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.message(podbag_desktop::Msg::Wake);
+    }
+}
+
 /// The views of VIEW_SHOTS, each in a new window so that no state carries over. In
 /// English and Korean, or in the languages of `PODBAG_SNAPSHOT_LANGS` (`fil,vi`); as
 /// tall as `PODBAG_SNAPSHOT_HEIGHT` (800) and, with `PODBAG_SNAPSHOT_WIDTH`, that wide.
@@ -521,10 +540,52 @@ fn views(out: &Path, filter: &str, scale: f32) {
                 kube_unreachable: Some("staging"),
                 ..MockOptions::default()
             };
+            let creating = *shot == "git-sandbox-creating";
+            let gate = opts.sandbox_create_gate.clone();
             let (backend, events) = Backend::mock(opts, || {});
-            let app = Desktop::new(backend, events, Options::inline());
+            let app = Desktop::new(
+                backend,
+                events,
+                Options {
+                    inline: !creating,
+                    ..Options::inline()
+                },
+            );
             let width = wide.unwrap_or(*width);
             let mut h = Harness::with_fonts(UiView::new(app), width, height, load_fonts());
+            let sandbox_shot = matches!(
+                *shot,
+                "git-sandboxes"
+                    | "git-sandbox-branches"
+                    | "git-sandbox-mcp"
+                    | "git-sandbox-creating"
+            );
+            let sample_repo = if cfg!(windows) {
+                r"C:\Projects\sample-app"
+            } else {
+                "/projects/sample-app"
+            };
+            if sandbox_shot {
+                use podbag_desktop_core::sandbox::{Action, DEFAULT_IMAGE, GitCreate};
+                let app = &h.view().app;
+                for (name, reference) in [("search", "feature/search"), ("cache", "feature/cache")]
+                {
+                    app.api
+                        .sandbox_create(
+                            app.session,
+                            &GitCreate {
+                                name: name.into(),
+                                image: DEFAULT_IMAGE.into(),
+                                repo: PathBuf::from(sample_repo),
+                                reference: reference.into(),
+                            },
+                        )
+                        .unwrap();
+                }
+                app.api
+                    .sandbox_action(app.session, "sandbox-cache", &Action::Stop)
+                    .unwrap();
+            }
             if *shot == "extensions" {
                 use podbag_desktop_core::extensions::Action;
                 let api = &h.view().app.api;
@@ -550,6 +611,41 @@ fn views(out: &Path, filter: &str, scale: f32) {
                 h.view_mut().app.command(c);
                 h.repaint();
             }
+            for _ in 0..match *shot {
+                "git-sandbox-guide-workspace" => 1,
+                "git-sandbox-guide-mcp" => 2,
+                _ => 0,
+            } {
+                h.click_id(podbag_ui::Id::of("sandbox-guide-next"));
+            }
+            if sandbox_shot {
+                h.click_id(podbag_ui::Id::of("sandbox-guide-skip"));
+                h.repaint();
+            }
+            if matches!(
+                *shot,
+                "git-sandbox-branches" | "git-sandbox-mcp" | "git-sandbox-creating"
+            ) {
+                use podbag_ui::Id;
+                if creating {
+                    wait_for_control(&mut h, Id::of("sandbox-new"));
+                }
+                h.click_id(Id::of("sandbox-new"));
+                h.click_id(Id::of("sandbox-repo"));
+                h.input(Synthetic::Text(sample_repo.into()));
+                h.click_id(Id::of("sandbox-branches"));
+                h.message(podbag_desktop::Msg::Wake);
+                if *shot == "git-sandbox-mcp" {
+                    h.click_id(Id::of(("sandbox-branch", "main")));
+                    h.click_id(Id::of("sandbox-copy-repo-mcp"));
+                } else if *shot == "git-sandbox-creating" {
+                    let branch = Id::of(("sandbox-branch", "feature/search"));
+                    wait_for_control(&mut h, branch);
+                    h.click_id(branch);
+                    gate.close();
+                    h.click_id(Id::of("sandbox-create"));
+                }
+            }
             if *shot == "terraform" {
                 h.view_mut()
                     .app
@@ -571,7 +667,9 @@ fn views(out: &Path, filter: &str, scale: f32) {
             for _ in 0..3 {
                 h.repaint();
             }
-            match h.capture(scale) {
+            let capture = h.capture(scale);
+            gate.open();
+            match capture {
                 Some((w, hgt, rgba)) => {
                     let path = out.join(format!("{name}.png"));
                     write_png(&path, w, hgt, &rgba).expect("write png");

@@ -27,7 +27,7 @@ pub enum Cmd {
         #[command(subcommand)]
         cmd: LabCmd,
     },
-    /// Run coding tasks in separate containers with private workspace copies
+    /// Run coding tasks in containers with independent workspaces
     Sandbox {
         #[command(subcommand)]
         cmd: SandboxCmd,
@@ -853,7 +853,25 @@ pub struct ExecArgs {
 
 #[derive(Subcommand)]
 pub enum SandboxCmd {
-    /// Copy a workspace and start a new sandbox
+    /// Serve sandbox tools to a local Model Context Protocol client over stdio
+    Mcp(SandboxMcpArgs),
+    /// List running and stopped workspaces
+    #[command(visible_alias = "ls")]
+    List {
+        /// Print machine-readable sandbox records
+        #[arg(long)]
+        json: bool,
+    },
+    /// List local Git branches that can be used for a sandbox
+    Branches {
+        /// Local Git repository or a folder inside it
+        #[arg(long, default_value = ".")]
+        repo: String,
+        /// Print the current branch and branch names as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start a sandbox from a directory or Git commit
     Create(SandboxCreateArgs),
     /// Run a command in the sandbox workspace
     Exec {
@@ -866,6 +884,8 @@ pub enum SandboxCmd {
     },
     /// Write the sandbox's workspace as a tar archive to stdout
     Export { name: String },
+    /// Write the changes of a Git sandbox as a patch
+    Patch { name: String },
     /// Start a stopped sandbox
     Start { name: String },
     /// Stop a sandbox and keep its workspace
@@ -880,15 +900,45 @@ pub enum SandboxCmd {
 }
 
 #[derive(Args)]
+pub struct SandboxMcpArgs {
+    /// Validate the selected scope on the engine and exit
+    #[arg(long)]
+    pub check: bool,
+    /// Expose only this existing sandbox (name or full container ID)
+    #[arg(long, required_unless_present = "repo", conflicts_with = "repo")]
+    pub sandbox: Option<String>,
+    /// Expose Git sandboxes belonging to this repository
+    #[arg(long, required_unless_present = "sandbox")]
+    pub repo: Option<String>,
+    /// Runtime image for new Git sandboxes (default: python:3.13-alpine)
+    #[arg(long, requires = "repo")]
+    pub image: Option<String>,
+    // Accepted for clients that still send workspace identity metadata.
+    #[arg(long, requires = "repo", hide = true)]
+    pub agent: Option<String>,
+}
+
+#[derive(Args)]
 pub struct SandboxCreateArgs {
+    // Legacy metadata flags have no effect on the workspace.
+    #[arg(long, hide = true)]
+    pub model: Option<String>,
+    #[arg(long, hide = true)]
+    pub agent: Option<String>,
     #[arg(long)]
     pub name: String,
     /// Linux image with /bin/sh and sleep
     #[arg(long)]
     pub image: String,
     /// Host directory to copy into /workspace
+    #[arg(long, required_unless_present = "repo", conflicts_with = "repo")]
+    pub workspace: Option<String>,
+    /// Local Git repository to snapshot into /workspace
     #[arg(long)]
-    pub workspace: String,
+    pub repo: Option<String>,
+    /// Git commit or ref in --repo (defaults to HEAD)
+    #[arg(long = "ref", requires = "repo")]
+    pub reference: Option<String>,
     /// Allow access to networks reachable from Podbag's bridge
     #[arg(long)]
     pub network: bool,

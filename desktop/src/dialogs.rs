@@ -30,6 +30,10 @@ pub enum Then {
         force: bool,
     },
     Prune(Kind),
+    RemoveSandbox {
+        session: u64,
+        id: String,
+    },
     Vm(&'static str),
     /// Switch the docker command: `use` or `back`.
     Docker(&'static str),
@@ -71,8 +75,17 @@ pub enum Then {
 /// What an ask dialog's text is for.
 pub enum AskFor {
     Rename(String),
+    SandboxRename {
+        session: u64,
+        id: String,
+        original: String,
+    },
     CreateVolume,
     Socket,
+    SandboxPatch {
+        session: u64,
+        id: String,
+    },
     /// The path of a training module file.
     ModuleFile,
 }
@@ -80,6 +93,7 @@ pub enum AskFor {
 pub enum Dialog {
     LocalInstaller(podbag_ui::widgets::scroll::ScrollState),
     Notifications(podbag_ui::widgets::scroll::ScrollState),
+    SandboxBranch(Box<crate::views::sandboxes::BranchPicker>),
     Confirm {
         title: String,
         text: String,
@@ -177,6 +191,7 @@ impl Dialog {
     /// The widget that has the focus when the dialog opens.
     pub fn first_focus(&self) -> Id {
         match self {
+            Self::SandboxBranch(_) => crate::views::sandboxes::BRANCH_SEARCH,
             Dialog::Ask { .. } => INPUT,
             Dialog::Run(f) => f.first_focus(),
             _ => CANCEL,
@@ -199,9 +214,13 @@ pub fn paint(d: &mut Desktop, ui: &mut Ui) {
     let t = ui.theme;
     let mut outcome = Outcome::Open;
     let mut submit = None;
+    let mut pick_patch = None;
     let escape = match &mut dlg {
         Dialog::LocalInstaller(scroll) => crate::views::local_kubernetes::installer(d, ui, scroll),
         Dialog::Notifications(scroll) => crate::views::notifications::history(d, ui, scroll),
+        Dialog::SandboxBranch(picker) => {
+            crate::views::sandboxes::paint_branch_picker(d, ui, picker)
+        }
         Dialog::Migration(m) => {
             if crate::views::migrate::paint_dialog(d, ui, m) {
                 outcome = Outcome::Close;
@@ -333,19 +352,39 @@ pub fn paint(d: &mut Desktop, ui: &mut Ui) {
             ok,
             error,
             working,
-            ..
+            then,
         } => dialog(ui, ID, 440., |ui, r| {
             let mut y = r.y;
             y += heading(ui, r.x, y, r.w, title) + 12.;
             let style = ui.style().with_size(13.).weight(600);
             ui.p.label(Rect::new(r.x, y, r.w, 18.), label, style, t.ink);
             y += 24.;
-            text_field(ui, input, Rect::new(r.x, y, r.w, 34.), None, !*working);
+            let browse = tr.t("sandbox.browse");
+            let browse_w = button::width(ui, &browse, None, false);
+            let patch = matches!(then, AskFor::SandboxPatch { .. });
+            let field_w = if patch { r.w - browse_w - 8. } else { r.w };
+            text_field(ui, input, Rect::new(r.x, y, field_w, 34.), None, !*working);
+            if patch
+                && button::button(
+                    ui,
+                    ID.with("patch-file"),
+                    Rect::new(r.right() - browse_w, y, browse_w, 34.),
+                    &browse,
+                    None,
+                    ButtonKind::Normal,
+                    !*working,
+                )
+            {
+                pick_patch = Some(std::path::PathBuf::from(input.content().trim()));
+            }
             y += 42.;
             if !error.is_empty() {
                 y += ui.paragraph(r.x, y, r.w, error, ui.style().with_size(13.), t.red) + 8.;
             }
-            if !*working && ui.has_focus(INPUT) && ui.key_pressed(NamedKey::Enter).is_some() {
+            let can_submit = !*working
+                && !input.content().trim().is_empty()
+                && !matches!(then, AskFor::SandboxRename { original, .. } if original == input.content().trim());
+            if can_submit && ui.has_focus(INPUT) && ui.key_pressed(NamedKey::Enter).is_some() {
                 submit = Some(input.content().trim().to_string());
             }
             let cancel = tr.t("action.cancel");
@@ -365,7 +404,7 @@ pub fn paint(d: &mut Desktop, ui: &mut Ui) {
             ) {
                 outcome = Outcome::Close;
             }
-            if button::button(ui, YES, rects[0], ok, None, ButtonKind::Primary, !*working) {
+            if button::button(ui, YES, rects[0], ok, None, ButtonKind::Primary, can_submit) {
                 submit = Some(input.content().trim().to_string());
             }
             y + 36. - r.y
@@ -446,6 +485,19 @@ pub fn paint(d: &mut Desktop, ui: &mut Ui) {
     if escape {
         outcome = Outcome::Close;
     }
+    if let Some(path) = pick_patch
+        && let Dialog::Ask {
+            working,
+            then: AskFor::SandboxPatch { session, id },
+            ..
+        } = &mut dlg
+    {
+        *working = true;
+        let args = (*session, id.clone(), path);
+        d.dialog = Some(dlg);
+        crate::views::sandboxes::browse_patch(d, args.0, args.1, args.2);
+        return;
+    }
     if let Some(text) = submit
         && !text.is_empty()
         && let Dialog::Ask { working, error, .. } = &mut dlg
@@ -503,6 +555,15 @@ fn finish(d: &mut Desktop, ui: &mut Ui, dlg: Dialog, yes: bool) {
                 force,
             } => d.remove(kind, id, name, force),
             Then::Prune(kind) => d.prune(kind),
+            Then::RemoveSandbox { session, id } => {
+                if d.session == session {
+                    crate::views::sandboxes::act(
+                        d,
+                        id,
+                        podbag_desktop_core::sandbox::Action::Remove,
+                    );
+                }
+            }
             Then::Vm(action) => d.run_vm_action(action),
             Then::Docker(to) => d.switch_docker(to),
             Then::Copy(text) => d.copy(&text, ui),
@@ -556,6 +617,7 @@ fn finish(d: &mut Desktop, ui: &mut Ui, dlg: Dialog, yes: bool) {
         | Dialog::KubeObject { .. }
         | Dialog::Migration(_)
         | Dialog::Import(_)
+        | Dialog::SandboxBranch(_)
         | Dialog::Run(_) => {}
     }
 }
