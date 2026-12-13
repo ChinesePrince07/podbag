@@ -65,10 +65,10 @@ fn shell_completions_follow_the_public_cli_without_an_engine() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn images_reports_output_failures_but_allows_closed_pipes() {
+fn images_reports_output_failures_but_allows_closed_pipes() -> std::io::Result<()> {
     use std::fs::OpenOptions;
 
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::tempdir()?;
     let images = || {
         let mut command = Command::new(BIN);
         command
@@ -79,17 +79,18 @@ fn images_reports_output_failures_but_allows_closed_pipes() {
         command
     };
 
-    let full = OpenOptions::new().write(true).open("/dev/full").unwrap();
-    let out = images().stdout(full).output().unwrap();
+    let full = OpenOptions::new().write(true).open("/dev/full")?;
+    let out = images().stdout(full).output()?;
     let error = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(125), "{error}");
     assert!(error.contains("cannot write the table"), "{error}");
 
-    let (reader, writer) = std::io::pipe().unwrap();
+    let (reader, writer) = std::io::pipe()?;
     drop(reader);
-    let out = images().stdout(writer).output().unwrap();
+    let out = images().stdout(writer).output()?;
     assert!(out.status.success(), "{:?}", out.stderr);
     assert!(out.stderr.is_empty(), "{:?}", out.stderr);
+    Ok(())
 }
 
 #[test]
