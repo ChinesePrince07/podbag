@@ -1172,32 +1172,108 @@ podbag system docker restore    # back to the context you had (Docker Desktop, â
 
 ### Docker Compose
 
-On Linux and macOS, `podbag compose` runs the Docker CLI with its Compose plugin.
-It sends requests to Podbag's default Docker API socket and leaves the current Docker
-context unchanged. Install the Docker CLI and Compose plugin first. On Linux, run
-`podbag system service --timeout 0` in another terminal or enable the systemd socket.
-On macOS, the Podbag VM or its standby provides the socket. Use `podbag vm start` if
-neither is running.
+On Linux and macOS, Podbag can build and run Compose projects on its own.
+If `docker compose version` succeeds, `podbag compose` keeps using that plugin.
+Otherwise it uses the built-in commands. Both use Podbag's socket and leave the
+current Docker context unchanged.
+
+To use the built-in commands even with Docker installed, run:
 
 ```sh
+export PODBAG_COMPOSE_PROVIDER=native
 podbag compose version
-podbag compose -f compose.yaml up -d
-podbag compose -f compose.yaml ps
-podbag compose -f compose.yaml down -v
+podbag compose config --services
+podbag compose up -d
+podbag compose ps
+podbag compose logs
+podbag compose down
 ```
 
-- Use `podbag compose --help` for Compose options. File discovery, project options and
-  environment files follow Docker Compose.
-- `up`, `down` (`-v`), `ps`, `logs`, `exec` and `run` work through the Docker API.
-- Supports the project's networks and volumes, several networks per service, service and
-  container names, `depends_on` with `condition: service_healthy`, restart policies and
-  health checks.
+The built-in commands start Podbag's service on Linux or its VM on macOS as needed.
+`version` and `config` work offline. Keep the same provider throughout a project's
+lifetime. Each provider manages its own resources.
+
+To build a service from a local Dockerfile and apply a development override:
+
+```sh
+podbag compose -f compose.yaml -f dev.yaml config
+podbag compose -f compose.yaml -f dev.yaml build web
+podbag compose -f compose.yaml -f dev.yaml up -d
+```
+
+- Repeat `-f FILE` in merge order, or use a colon-separated `COMPOSE_FILE`.
+  Without either, Podbag searches the current directory and its parents for
+  `compose.yaml`, `compose.yml`, `docker-compose.yaml` or `docker-compose.yml` and
+  loads a matching `.override.yaml` or `.override.yml` when present. Relative bind
+  paths, local build contexts and service `env_file` paths start at the first
+  file's directory.
+- Podbag expands variables in each file's values before merging. The shell takes
+  precedence over the first file's `.env`. Repeat `--env-file PATH` to load specific
+  files instead. Later files win. Use single-line `NAME=VALUE` assignments.
+  Single quotes preserve literal values. Use `$VAR`, `${VAR}`, `${VAR:-default}`,
+  `${VAR:?message}`, `${VAR:+alternative}` or `$$` for a literal dollar sign.
+  Omit the colon to distinguish an empty value from an unset variable.
+  `config` prints expanded values, including values from service environment
+  files. Use `config -q` to validate without printing secrets.
+- Set `env_file: app.env` on a service to pass variables to its containers.
+  A list loads files in order, including entries appended by override files.
+  Later entries win and `environment` takes precedence even for empty values.
+  Use `{path: dev.env, required: false}` to skip a missing file or
+  `{path: literal.env, format: raw}` to keep quotes and dollar signs as written.
+  Each service has its own environment. These files do not supply variables
+  for expanding the Compose YAML.
+- Services without `profiles` start by default. For `profiles: [dev, debug]`,
+  enable either profile with `podbag compose --profile dev up -d`.
+  Repeat `--profile`, use `--profile '*'` for all profiles or set a comma-separated
+  `COMPOSE_PROFILES` when no flag is given. List names with `config --profiles`.
+  Starting a service by name enables its profiles and starts just that service
+  and its dependencies. Enable any other profiles its dependencies require.
+  Use the same profile flags with `down`.
+- Later files override individual environment variables, build arguments and
+  mounts at the same container path. Commands, entrypoints and health check
+  tests replace earlier ones. Set the project name with `-p NAME`,
+  `COMPOSE_PROJECT_NAME` or top-level `name`. The default is the directory name.
+- `build [SERVICE...]` uses `podbag build` and accepts `--no-cache` and `--pull`.
+  Use `build: ./app` or a mapping with `context`, `dockerfile` (relative to the
+  context), `args`, `target`, `network`, `no_cache` and `pull`. Without `image`,
+  Podbag tags the result as `PROJECT-SERVICE`. On macOS, share the local build
+  directory with the VM.
+- A remote `build.context` can point to an HTTP(S) tar archive (plain, gzip or
+  zstd, up to 1 GiB) or a text Dockerfile (up to 4 MiB). The latter has an empty
+  context. For a Git repository, install Git and use a URL such as
+  `https://example.org/app.git#main:backend`. The part after `#` selects a
+  branch, tag or commit and an optional subdirectory. Omit it to build from
+  the default branch. Use `git+https://` for repositories without a `.git`
+  suffix. For an archive or Git tree, keep `dockerfile` inside the selected
+  context. Only a build fetches remote data.
+- Git contexts include nested submodules at the commits recorded by their
+  parent repositories. A subdirectory can point inside a submodule. Podbag
+  skips unrelated submodules and excludes Git metadata directories and files
+  named `.git`. Use HTTP(S), SSH, Git or relative submodule URLs. A local
+  file URL or an unavailable commit stops the build before the builder runs.
+- `up -d [SERVICE...]` builds missing images, pulls other missing images and starts one
+  container per service in dependency order. `up -d --build` rebuilds first.
+  A changed image ID replaces the built service's container. Keep persistent
+  data in volumes. Run `down` before changing other container settings.
+  `down` removes project containers and networks. Add `-v` to remove named volumes.
+- `exec SERVICE COMMAND` runs in a service container. `run --rm SERVICE COMMAND`
+  starts its dependencies and runs a temporary container without publishing ports.
+- Services support `image`, `command`, `entrypoint`, `container_name`, `hostname`,
+  `user`, `working_dir`, `read_only`, `environment`, short-form `ports`, bind mounts
+  and named volumes, `tmpfs` lists, network lists, `restart`, `stop_grace_period`,
+  health checks and `depends_on` with `service_started` or `service_healthy`.
+  A health wait lasts up to two minutes. Declare networks and volumes with empty
+  settings.
+- Use `PODBAG_COMPOSE_PROVIDER=docker` for attached `up`. This requires the Docker
+  CLI with its Compose plugin. Start
+  `podbag system service --timeout 0` or enable socket activation on Linux.
+  On macOS, run `podbag vm start` if neither the VM nor its standby is running.
+  Use `podbag compose --help` to see the selected provider's options.
 - By default, names live in each container's `/etc/hosts`. When replicas share a name,
   the first one answers. The optional embedded DNS resolver returns every matching
   address for direct DNS queries.
-- `podbag compose build` works with the classic builder (see below), or with a buildx
-  builder (`--builder`).
-
+- With the plugin, `podbag compose build` works with the classic builder (see below)
+  or a buildx builder (`--builder`).
 - Compose's `stop_grace_period` is saved in `Config.StopTimeout`. Stop and restart
   use it unless the caller supplies a timeout. With neither setting, podbag waits
   10 seconds. A zero timeout allows immediate killing; a negative timeout waits
@@ -2172,9 +2248,6 @@ open target/release/podbag.app
   desktop/bundle-macos.sh release --with-cli
   ```
 
-- For an Intel Mac, set `CARGO_BUILD_TARGET=x86_64-apple-darwin` and `PODBAG_GUEST_DIR`
-  to an x86_64 guest ([Building on macOS](build.md#macos)).
-
 - Run bare, the executable's menu says About, Hide and Quit podbag, but macOS shows
   `podbag-desktop` as the menu bar's title and in the Dock. Only a bundle changes that.
 - Linux: `desktop/podbag.desktop` is a desktop entry named podbag. Copy it to
@@ -2740,10 +2813,8 @@ spec:
 
 ### The VM
 
-- On a Mac (Apple silicon or Intel), podbag runs containers in a small Linux VM of its own
-  (Virtualization.framework, Linux 6.18).
-- The VM has the Mac's CPU. Images are pulled for it: `linux/arm64` on Apple silicon,
-  `linux/amd64` on an Intel Mac.
+- podbag supports macOS on Apple Silicon only. It runs containers in an arm64
+  Linux VM using Virtualization.framework and pulls `linux/arm64` images.
 - The first command starts the VM in about half a second.
 - The VM powers off 60 seconds after the last container. `podbag vm set --idle` changes
   this.
@@ -2957,8 +3028,7 @@ docker buildx build --load -t app .
 ### Build it yourself
 
 - Release files carry the VM already. To build one: [build.md](build.md#macos).
-- Images must be for the VM's CPU: `linux/arm64` on Apple silicon, `linux/amd64` on an
-  Intel Mac. The VM has no Rosetta.
+- Use `linux/arm64` images. The VM does not provide Rosetta.
 
 ## Windows (experimental)
 
