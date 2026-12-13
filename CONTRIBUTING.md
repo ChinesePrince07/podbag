@@ -41,6 +41,9 @@ flowchart LR
 
 ## Report a problem
 
+If you attach screenshots, show the current bug in English. Describe the expected
+behavior in words. Leave the before-and-after comparison for the pull request.
+
 Open an issue. Include:
 
 - the command you ran,
@@ -138,7 +141,7 @@ In the VM: `dev/vm.sh run bash -c 'cargo build && PODBAG=$CARGO_TARGET_DIR/debug
 - Link a Podbag issue with `Closes #123` in the PR body.
 - Use the branch format `type/issue-number-description`, such as `fix/123-startup-time`.
 - Write short English bullets under `## Summary` and `## Verification`.
-- Embed an English screenshot of the changed UI, command output, or test results under `## Verification`.
+- Follow the [verification screenshot requirements](#verification-screenshots).
 - The **PR contribution bot** updates one comment on ready pull requests targeting `main`. It lists any items to fix without failing CI. Maintainers can rerun just the bot from Actions with the PR number.
 - One change per pull request, with tests for new behavior.
 - Handle every error explicitly, including in tests. Use `?` to propagate errors or
@@ -151,6 +154,28 @@ In the VM: `dev/vm.sh run bash -c 'cargo build && PODBAG=$CARGO_TARGET_DIR/debug
   store's integration tests, the end-to-end tests and nginx, without root and as root.
 - Commit messages are one line: `type: what changed`. Types: `feat`, `fix`, `docs`,
   `test`, `refactor`, `chore`.
+
+### Verification screenshots
+
+Embed screenshots under `## Verification` in the PR body. Use English for all visible
+text, including menus, error messages, terminal output, and test results. Write captions
+and alt text in English. Check that each image renders on GitHub.
+
+For a **bug fix**, include a **Before** and **After** screenshot for each affected
+interface. Repeat the same steps with the same input, data, and environment. Label
+each pair and point out the value or behavior that changed.
+
+| Interface | Before | After |
+| --- | --- | --- |
+| CLI | Command and incorrect output | Same command and corrected output |
+| GUI (Podbag Desktop) | Screen showing the bug | Same screen showing the fix |
+| TUI (terminal interface) | Terminal view showing the bug | Same view after the same key sequence |
+
+If the bug affects all three interfaces, include six screenshots. For a bug with no
+visible interface, show the same command or regression test failing and then passing.
+
+For **other changes**, include at least one screenshot of the changed screen,
+command output, or test results.
 
 ## Release
 
