@@ -480,20 +480,21 @@ mod tests {
     }
 
     #[test]
-    fn json_logs_preserve_characters_across_the_record_limit() {
+    fn json_logs_preserve_characters_across_the_record_limit()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
         for stream in [Stream::Stdout, Stream::Stderr] {
             for character in ['é', '한', '🦀'] {
                 for bytes_at_limit in 1..character.len_utf8() {
-                    let tmp = tempfile::tempdir().unwrap();
-                    let mut w = LogWriter::open(tmp.path(), 1 << 20).unwrap();
+                    let tmp = tempfile::tempdir()?;
+                    let mut w = LogWriter::open(tmp.path(), 1 << 20)?;
                     let mut expected = "x".repeat(MAX_LINE - bytes_at_limit);
                     expected.push(character);
                     expected.push('\n');
                     let bytes = expected.as_bytes();
 
-                    w.write(stream, &bytes[..MAX_LINE]).unwrap();
-                    w.write(stream, &bytes[MAX_LINE..]).unwrap();
-                    w.flush_partial().unwrap();
+                    w.write(stream, &bytes[..MAX_LINE])?;
+                    w.write(stream, &bytes[MAX_LINE..])?;
+                    w.flush_partial()?;
 
                     let all = lines(tmp.path());
                     assert_eq!(all.len(), 2);
@@ -510,19 +511,21 @@ mod tests {
                 }
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn json_logs_still_replace_invalid_utf8_and_flush_an_incomplete_character() {
-        let tmp = tempfile::tempdir().unwrap();
-        let mut w = LogWriter::open(tmp.path(), 1 << 20).unwrap();
+    fn json_logs_still_replace_invalid_utf8_and_flush_an_incomplete_character()
+    -> std::result::Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let mut w = LogWriter::open(tmp.path(), 1 << 20)?;
         let mut bytes = vec![b'x'; MAX_LINE - 1];
         bytes[0] = 0xFF;
         bytes.extend_from_slice("한".as_bytes());
         bytes.extend_from_slice(&[0xF0, 0x9F]);
 
-        w.write(Stream::Stdout, &bytes).unwrap();
-        w.flush_partial().unwrap();
+        w.write(Stream::Stdout, &bytes)?;
+        w.flush_partial()?;
 
         let actual: String = lines(tmp.path())
             .into_iter()
@@ -530,6 +533,7 @@ mod tests {
             .collect();
         assert!(actual == String::from_utf8_lossy(&bytes));
         assert_eq!(w.pending(Stream::Stdout), 0);
+        Ok(())
     }
 
     #[test]
